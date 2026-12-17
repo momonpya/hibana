@@ -174,7 +174,8 @@ pub const PROJECTED_RECV: u16 = 0x0302;
 
 /// First record of a compiled protocol snapshot from [`projected`](super::projected::projected).
 ///
-/// `ts` is format version 1, with bit 16 set when actor bindings are present.
+/// `ts` is format version 1 for positive-only source, or version 2 if a source
+/// Roll has minimum zero, with bit 16 set when actor bindings are present.
 /// `causal_key` is `initial_actor<<8 | requested_role`. `arg0` contains global
 /// event count in the high 16 bits and scope marker count in the low 16 bits;
 /// `arg1` contains actor decision count and initial actor count in that order.
@@ -199,6 +200,9 @@ pub const PROJECTED_SOURCE: u16 = 0x0312;
 /// `reentrant<<2 | boundary` (enter 0, parallel split 1, exit 2). A scope ID is
 /// `kind<<13 | ordinal`, with kind route 0, roll 1 or parallel 2. Marker order
 /// preserves nesting even when several scopes have identical event bounds.
+/// Version 2 additionally uses `arg1` bit 3 for a minimum-zero Roll. That bit
+/// occurs on both enter and exit, must agree, and is forbidden on other kinds.
+/// It creates no actual visit, operation or ownership transfer.
 pub const PROJECTED_SCOPE: u16 = 0x0313;
 
 /// One compiled choice authority. `ts` is row ordinal, `causal_key` is its
@@ -232,9 +236,12 @@ pub const PROJECTED_INITIAL_ACTOR: u16 = 0x0317;
 /// - `arg0`: full [`SessionId`](crate::runtime::ids::SessionId) raw value
 /// - `arg1`: route_site<<16 | resolver_id
 /// - `causal_key`: executing_actor<<8 | result
-/// - `result`: Left = 0, Right = 1, Reject = 0xff
+/// - `result`: Left = 0, Right = 1, qualified temporary Unavailable = 0xfe,
+///   terminal Reject = 0xff
 ///
 /// `PROJECTED_CHOICE` identifies the controlling logical role for this site.
 /// The actor is recorded for rejected decisions too, even when no Endpoint
-/// operation subsequently commits.
+/// operation subsequently commits. Neither refusal selects an arm or advances
+/// the source. The temporary result certifies the core's checked ordinary Wire
+/// send boundary; this record does not encode the candidate source event.
 pub const RESOLVER_AUDIT: u16 = 0x0407;

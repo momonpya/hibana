@@ -276,7 +276,11 @@ checks are rejected during compilation.
 response to that choice. **Knowledge of choice** means that a role can learn
 which branch was selected before it must act differently in that branch.
 
-For a message-based choice, both branches must have the same choosing role.
+For message-based and resolver-based choices, the first source sends must
+have the same choosing actor. Delegated logical roles may differ when their
+ownership expressions agree on every source path. Overlapping sets of possible
+owners do not establish this agreement. Each Endpoint still exposes only its
+own logical role's operations.
 Other participating roles must learn the choice from incoming messages.
 Projection follows each role's local path through both branches. Common
 incoming steps may come first, but the paths must eventually provide
@@ -309,6 +313,13 @@ application function that selects a branch. This changes how the choice is
 made, but does not bypass other roles' projection checks or send the decision
 to another machine. The application or deployment must supply any agreement
 needed before a choice message arrives.
+
+At a fresh repeated resolver choice, an ordinary Wire send at an unselected
+source head can remain `Pending` while another live Endpoint of the same actor
+executes the selected arm. This applies only when that entire arm excludes the
+waiting Endpoint as sender, receiver, and moved payload. The same Future keeps
+its original input and rechecks current ownership, progress, and choice on its
+next poll. An input that moves an Endpoint cannot obtain this Wire-only wait.
 
 ### Parallel communication and repetition
 

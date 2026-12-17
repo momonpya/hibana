@@ -42,7 +42,7 @@ where
         mut waiters: WaiterTransfer,
         out: *mut (),
     ) {
-        let should_wake = unsafe {
+        unsafe {
             // SAFETY: send polling owns the carrier endpoint slot selected by
             // `handle`; the result is written to `out` after the callback returns.
             Self::with_public_endpoint_mut_publish::<'cfg, _, _>(
@@ -62,15 +62,10 @@ where
                         >,
                     >(out)
                     .write(poll);
-                    should_wake
+                    ((), should_wake)
                 },
             )
         };
-        if should_wake {
-            // SAFETY: the carrier borrow above ended; the send future still
-            // retains this issued Endpoint and its runtime lifetime.
-            unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
-        }
     }
 
     pub(super) unsafe fn poll_send_admission_public_endpoint(
@@ -81,7 +76,7 @@ where
     ) {
         // SAFETY: the issued handle selects the uniquely borrowed operation.
         // The input belongs to the same resident send used by normal poll.
-        let should_wake = unsafe {
+        unsafe {
             Self::with_public_endpoint_mut_publish::<'cfg, _, _>(
                 ptr,
                 handle,
@@ -92,13 +87,9 @@ where
                 |poll| {
                     let should_wake = matches!(poll, Poll::Ready(Err(_)));
                     OutSlot::erased::<Poll<crate::endpoint::SendResult<()>>>(out).write(poll);
-                    should_wake
+                    ((), should_wake)
                 },
             )
         };
-        if should_wake {
-            // SAFETY: the carrier borrow ended before waking other views.
-            unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
-        }
     }
 }

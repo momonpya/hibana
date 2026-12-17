@@ -335,6 +335,28 @@ impl<'a> Query<'a> {
                         if matches!((left, right), (Value::Unchanged, Value::Unchanged)) {
                             return Value::Unchanged;
                         }
+                        // A route may restore its entry owner in one arm and
+                        // leave it unchanged in the other. Query only that
+                        // earlier cut; a known equal atom proves both arms.
+                        // An unresolved or different entry keeps this choice.
+                        let restored = match (left, right) {
+                            (Value::Unchanged, returned) | (returned, Value::Unchanged) => {
+                                self.known_atom(returned)
+                            }
+                            _ => None,
+                        };
+                        if let Some(returned) = restored
+                            && let Evaluation::Atom(entry) = self.delegated_owner(
+                                At {
+                                    key: at.key,
+                                    cut: start,
+                                },
+                                context,
+                            )
+                            && Self::same_atom(entry, returned)
+                        {
+                            return Value::Atom(returned);
+                        }
                         match (self.known_atom(left), self.known_atom(right)) {
                             (Some(left), Some(right)) if Self::same_atom(left, right) => {
                                 Value::Atom(left)

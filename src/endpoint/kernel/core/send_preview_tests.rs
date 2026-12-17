@@ -285,3 +285,92 @@ async fn an_ambiguous_route_arm_does_not_reject_an_unambiguous_resolved_send()
     assert!(network.queue_is_empty());
     Ok(())
 }
+
+#[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
+#[test]
+async fn a_resolver_selected_wire_with_a_pending_prefix_is_recoverable()
+-> core::result::Result<(), hibana::EndpointError> {
+    use crate::{SendRequest, runtime::resolver::DecisionArm};
+    use core::{
+        cell::Cell,
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    type Growth = g::Msg<60, u32>;
+    type Rate = g::Msg<62, u32>;
+    let global = g::route(
+        g::seq(g::send::<0, 1, Growth>(), g::send::<0, 1, Rate>()),
+        g::send::<0, 1, Rate>(),
+    )
+    .resolve::<17>();
+    let sender_program = project::<0>(&global);
+    let receiver_program = project::<1>(&global);
+
+    // Exercise both the actual nonblocking file boundary and ordinary await's
+    // first poll. The opposite arm has an eligible Rate, so the resolver runs;
+    // its selected arm has an unfinished Growth before its matching Rate.
+    for admission_only in [true, false] {
+        let network = TestTransport::new();
+        let mut slab = [0; 64 * 1024];
+        let calls = Cell::new(0usize);
+        let mut storage = SessionKitStorage::uninit();
+        let runtime = storage
+            .init()
+            .rendezvous(&mut slab, network.clone())
+            .unwrap();
+        runtime
+            .set_resolver(
+                &sender_program,
+                ResolverRef::<17>::decision_state(&calls, |calls| {
+                    calls.set(calls.get() + 1);
+                    Ok(DecisionArm::Left)
+                }),
+            )
+            .unwrap();
+        let session = SessionId::new(if admission_only { 2200 } else { 2201 });
+        let mut sender = runtime.enter(session, &sender_program).unwrap();
+        let mut receiver = runtime.enter(session, &receiver_program).unwrap();
+        let mut tap = runtime.tap();
+        tap.by_ref().for_each(drop);
+        assert!(network.queue_is_empty());
+
+        {
+            let mut original = pin!(sender.send::<Rate>(&37));
+            let mut cx = Context::from_waker(Waker::noop());
+            let outcome = if admission_only {
+                original.as_mut().poll_admission(&mut cx)
+            } else {
+                original.as_mut().poll(&mut cx)
+            };
+            match outcome {
+                Poll::Ready(Err(error)) => assert!(error.is_unavailable(), "{error:?}"),
+                Poll::Ready(Ok(())) => panic!("Rate must not bypass its selected Growth prefix"),
+                Poll::Pending => panic!("a held source prefix must refuse this borrowed request"),
+            }
+            assert_eq!(calls.get(), 1);
+            assert!(network.queue_is_empty());
+            let audit = tap
+                .next()
+                .expect("the actual resolver result must be recorded");
+            assert_eq!(audit.id(), crate::runtime::tap::RESOLVER_AUDIT);
+            assert_eq!(audit.arg0(), session.raw());
+            assert_eq!(audit.arg1(), 17);
+            assert_eq!(audit.causal_key(), 0);
+            assert!(
+                tap.next().is_none(),
+                "the refused original future must emit no SEND_POLL, frame, commit, or choice"
+            );
+            // Inspect the refusal while the same original future still exists;
+            // no replacement call or second poll can create the evidence.
+        }
+
+        sender.send::<Growth>(&41).await?;
+        assert_eq!(receiver.offer().await?.recv::<Growth>().await?, 41);
+        sender.send::<Rate>(&43).await?;
+        assert_eq!(receiver.recv::<Rate>().await?, 43);
+        assert!(network.queue_is_empty());
+    }
+    Ok(())
+}

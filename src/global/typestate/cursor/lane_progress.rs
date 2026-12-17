@@ -190,18 +190,35 @@ impl EventCursor {
         self.potential_offer_lane_step(view, lane as u8, self.step_index_at_lane(lane)?, selected)
     }
 
-    fn potential_offer_lane_step(
+    /// Find a pending original view/lane row at or after a source seed.
+    /// A retained earlier body can have a continuation before the stored
+    /// physical lane head. This returns only a locator; ordinary admission
+    /// still checks the selected row and no progress is changed here.
+    pub(crate) fn potential_offer_lane_step(
         &self,
         view: u8,
         lane: u8,
         start: usize,
         selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> Option<usize> {
+        let program = self.machine().event_program();
+        program.find_view_lane_step(
+            view,
+            lane,
+            start,
+            self.potential_offer_lane_inspector(program, selected),
+        )
+    }
+
+    fn potential_offer_lane_inspector<'a>(
+        &'a self,
+        program: &'a crate::global::event_program::LocalEventProgram,
+        selected: &'a mut dyn FnMut(ScopeId) -> Option<u8>,
+    ) -> impl FnMut(usize) -> core::ops::ControlFlow<(), usize> + 'a {
         use super::scope_route::ConflictAdmission;
         use core::ops::ControlFlow;
 
-        let program = self.machine().event_program();
-        program.find_view_lane_step(view, lane, start, |step| {
+        move |step| {
             if self.local_event_done(step) {
                 return ControlFlow::Continue(step + 1);
             }
@@ -223,7 +240,7 @@ impl EventCursor {
             } else {
                 ControlFlow::Break(())
             }
-        })
+        }
     }
 
     /// A retained visit can expose its first pending incoming continuation
@@ -255,6 +272,35 @@ impl EventCursor {
                         .is_some())
                 .then_some(candidate)
             })
+    }
+
+    /// Read-only discovery beyond an optional prefix. Enumerate original
+    /// nullable exits, so several adjacent optional bodies can expose their
+    /// later continuation without moving the current physical lane head.
+    /// Every result still needs normal row admission and the checked kernel cut.
+    pub(crate) fn nullable_offer_lane_candidates<'a>(
+        &'a self,
+        head: usize,
+        view: u8,
+        lane: u8,
+        selected: &'a mut dyn FnMut(ScopeId) -> Option<u8>,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let local = self.machine().event_program();
+        let mut search = local.view_lane_step_searcher(
+            view,
+            lane,
+            self.potential_offer_lane_inspector(local, selected),
+        );
+        (0..local.footprint().roll_scope_count).filter_map(move |slot| {
+            let (_scope, allows_empty, end) =
+                crate::invariant_some(local.roll_scope_minimum_by_slot(slot));
+            if !allows_empty {
+                return None;
+            }
+            let candidate = search(end)?;
+            self.nullable_predecessor_end(head, candidate)
+                .map(|_| candidate)
+        })
     }
 
     #[inline(always)]

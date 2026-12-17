@@ -99,7 +99,18 @@ where
             .is_some_and(|branch| branch.branch_meta.choice.is_none())
         {
             let branch = crate::invariant_some(self.operation.public_route_branch.take());
-            let frame = crate::invariant_some(branch.offered_frame);
+            let Some(frame) = branch.offered_frame else {
+                // An ordinary outgoing preview owns intent only. Releasing it
+                // cannot accept/requeue a frame, move an Endpoint, or advance
+                // source progress. The eventual typed send always rechecks.
+                if branch.branch_meta.kind != BranchKind::ArmSend {
+                    crate::invariant();
+                }
+                return;
+            };
+            if branch.branch_meta.kind != BranchKind::WireRecv {
+                crate::invariant();
+            }
             let lane = frame.lane() as usize;
             let result = frame
                 .into_frame()

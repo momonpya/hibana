@@ -23,12 +23,50 @@ fn offer_priority(base: u8, locally_ready: bool, unmade: bool) -> u8 {
 }
 
 impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
+    /// Discover a source-enabled ordinary send in this offer's interest. It does not own
+    /// its payload or create a route decision. Admission is repeated during
+    /// callback-free publication and by the eventual typed send.
+    pub(super) fn read_ordinary_send_offer(
+        &self,
+        mode: crate::endpoint::OfferMode,
+    ) -> Option<crate::global::typestate::StateIndex> {
+        let mut candidate = None;
+        let mut previews = self.preview_queries();
+        self.for_each_projected_offer_step(None, None, &mut previews, |row, _, previews| {
+            if candidate.is_none()
+                && row.direction() == RoleLocalDirection::Send
+                && mode.allows_ordinary_send(row.atom().label, row.atom().payload)
+                && !row.atom().origin.is_session()
+                && row.conflict().to_conflict().is_none()
+                && row.route_scope().is_none()
+                && self.offer_row_is_enabled(row, previews)
+            {
+                candidate = checked_state_index(row.index());
+            }
+            ControlFlow::Continue(())
+        });
+        candidate
+    }
+
     /// Read candidates and incoming directions from the same progress cut.
     /// The result contains locators, never admission that survives callbacks.
     pub(in crate::endpoint::kernel::offer) fn read_projected_offer_frontier(
         &self,
         visited: &FrontierVisitSet,
         only_lane: Option<u8>,
+    ) -> RecvResult<ProjectedOfferFrontier> {
+        self.read_projected_offer_frontier_with_interest(
+            visited,
+            only_lane,
+            crate::endpoint::OfferMode::All,
+        )
+    }
+
+    pub(in crate::endpoint::kernel::offer) fn read_projected_offer_frontier_with_interest(
+        &self,
+        visited: &FrontierVisitSet,
+        only_lane: Option<u8>,
+        mode: crate::endpoint::OfferMode,
     ) -> RecvResult<ProjectedOfferFrontier> {
         let mut selected = None;
         let mut incoming = [0; LANE_SET_VIEW_WORDS];
@@ -46,7 +84,9 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                     let receive_enabled = (incoming[word] & bit == 0
                         && row.direction() == RoleLocalDirection::Recv)
                         .then(|| self.offer_row_is_enabled(row, previews));
-                    if receive_enabled == Some(true) {
+                    if receive_enabled == Some(true)
+                        && !mode.excludes(row.atom().label, row.atom().payload)
+                    {
                         incoming[word] |= bit;
                     }
                     outcome = self.consider_offer_candidate(
@@ -78,6 +118,14 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         &self,
         inspected_lanes: &[LaneWord; LANE_SET_VIEW_WORDS],
     ) -> [LaneWord; LANE_SET_VIEW_WORDS] {
+        self.read_projected_incoming_with_interest(inspected_lanes, crate::endpoint::OfferMode::All)
+    }
+
+    pub(in crate::endpoint::kernel::offer) fn read_projected_incoming_with_interest(
+        &self,
+        inspected_lanes: &[LaneWord; LANE_SET_VIEW_WORDS],
+        mode: crate::endpoint::OfferMode,
+    ) -> [LaneWord; LANE_SET_VIEW_WORDS] {
         let mut incoming = [0; LANE_SET_VIEW_WORDS];
         let borrow_mask = (!self.region.is_whole()).then(|| self.region.mask());
         let lanes = self.progress.cursor.offer_candidate_lanes(borrow_mask);
@@ -91,6 +139,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             &mut previews,
             |row, lane, previews| {
                 if row.direction() == RoleLocalDirection::Recv
+                    && !mode.excludes(row.atom().label, row.atom().payload)
                     && self.offer_row_is_enabled(row, previews)
                 {
                     let (word, bit) = lane_word_index(usize::from(lane));
@@ -231,6 +280,21 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 if yield_entry(index, lane as u8, previews).is_break() {
                     continue 'lanes;
                 }
+                // Keep the literal head for a new visit, then discover the
+                // current continuation from that same immutable source seed.
+                // A later independent reset can put the physical lane head
+                // past this body; completed or excluded heads alone must not
+                // hide its unfinished work. All candidates retain the same
+                // view/region checks and normal event/custody admission.
+                if let Some(pending) = self.progress.cursor.potential_offer_lane_step(
+                    self.public_header.role(),
+                    lane as u8,
+                    index,
+                    &mut |scope| self.selected_arm_for_scope(scope),
+                ) && yield_entry(pending, lane as u8, previews).is_break()
+                {
+                    continue 'lanes;
+                }
             }
             let head = self.progress.cursor.index_for_lane_step(lane);
             if let Some(index) = head {
@@ -247,11 +311,13 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 {
                     continue;
                 }
-                if let Some(candidate) = self.progress.cursor.offer_lane_head(
+                let potential_head = self.progress.cursor.offer_lane_head(
                     self.public_header.role(),
                     lane,
                     &mut |scope| self.selected_arm_for_scope(scope),
-                ) && yield_entry(candidate, lane as u8, previews).is_break()
+                );
+                if let Some(candidate) = potential_head
+                    && yield_entry(candidate, lane as u8, previews).is_break()
                 {
                     continue;
                 }
@@ -262,6 +328,16 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                     &mut |scope| self.selected_arm_for_scope(scope),
                 ) {
                     if yield_entry(index, lane as u8, previews).is_break() {
+                        continue 'lanes;
+                    }
+                }
+                for candidate in self.progress.cursor.nullable_offer_lane_candidates(
+                    potential_head.unwrap_or(index),
+                    self.public_header.role(),
+                    lane as u8,
+                    &mut |scope| self.selected_arm_for_scope(scope),
+                ) {
+                    if yield_entry(candidate, lane as u8, previews).is_break() {
                         continue 'lanes;
                     }
                 }

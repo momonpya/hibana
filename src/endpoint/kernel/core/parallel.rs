@@ -217,9 +217,13 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
     fn parallel_arm_has_work(&self, source: core::ops::Range<usize>) -> bool {
         let cursor = &self.progress.cursor;
         let role = self.public_header.role();
-        if !cursor.is_view_complete(role, source.clone(), false, &mut |scope| {
-            self.selected_arm_for_scope(scope)
-        }) {
+        if !cursor.is_view_complete(
+            role,
+            source.clone(),
+            false,
+            &mut |scope| self.selected_arm_for_scope(scope),
+            &mut |_| false,
+        ) {
             return true;
         }
         let first = cursor.source_effect_start(source.start);
@@ -338,6 +342,11 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 .progress
                 .cursor
                 .retained_roll_continuation_after(index, source.clone())
+                && !self
+                    .progress
+                    .cursor
+                    .nullable_roll_continuation_after(index, source.clone())
+                && !self.nullable_quiet_predecessor_of(event, source.start)
             {
                 return false;
             }
@@ -451,8 +460,19 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                             )
                         });
                     let candidate = ((start, split, end), origin, left, right);
-                    // Classify completed repetitions before comparing enabled groups.
-                    if origin.is_some() && repeated.is_some() {
+                    // A finished view can still expose a child roll's fresh
+                    // candidates without starting its enclosing prefix. Keep
+                    // that old group as a fallback, with its original origin,
+                    // while looking for an unfinished forward group.
+                    let repeating = origin.is_some()
+                        || self.progress.cursor.is_view_complete(
+                            self.public_header.role(),
+                            start..end,
+                            false,
+                            &mut |scope| self.selected_arm_for_scope(scope),
+                            &mut |_| false,
+                        );
+                    if repeating && repeated.is_some() {
                         return None;
                     }
                     if !self.parallel_region_covers_frontier(
@@ -462,7 +482,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                     ) {
                         return None;
                     }
-                    if origin.is_none() {
+                    if !repeating {
                         if multiple && waiting_continuation.is_none() {
                             let remaining = match (
                                 self.parallel_arm_has_work(start..split),

@@ -22,6 +22,12 @@ structure ShapeInput where
 -- The result is attached to its individual call. Only the passive state is shared.
 abbrev ShapeCallReceipt := Nat × Option (Nat × Nat)
 
+structure ShapeBranchAnswer where
+  label : Option Nat
+  accepted : Bool
+  cut : Option ShapeCallReceipt
+  deriving Lean.FromJson
+
 structure ShapeAttempt where
   choice : List Nat
   «prefix» : List Nat
@@ -31,6 +37,7 @@ structure ShapeAttempt where
   accepted : Bool
   parked : List (Nat × Bool)
   cuts : Option ShapeCallReceipt × Option ShapeCallReceipt := (none, none)
+  branch : Option ShapeBranchAnswer := none
   deriving Lean.FromJson
 
 -- One immutable query matrix per source; every history retains every answer.
@@ -46,6 +53,7 @@ structure ShapeOutputGroup where
   prefixChoices : List (List Nat)
   answers : Array (Bool × List (Nat × Bool))
   cuts : Array (Option ShapeCallReceipt × Option ShapeCallReceipt)
+  branches : Array (Option ShapeBranchAnswer)
   deriving Lean.FromJson
 
 structure ShapeCallContext where
@@ -2193,6 +2201,99 @@ def shapeCheckPublicCuts (name : Nat) (catalog images states questions output : 
     ("readiness", Lean.toJson readiness)]).compress
   IO.println s!"Checked source {name}: {stateRows.size} actual cuts, {queries.size} public queries"
 
+-- This map changes only the actual target operation's lease phase.
+-- It is not Drop: the exact actual offered event and choice are retained.
+-- shapePrepareLiveBranch first checks the observed live receive-capable lease.
+def shapeBranchLeaseSlot (cut : PublicOperationCut) (slot : OperationSlotObservation) :
+    OperationSlotObservation :=
+  if slot.key = (cut.target.view, cut.target.lane) then { slot with phase := .idle }
+  else slot
+
+def shapeBranchQueryCut (cut : PublicOperationCut) : PublicOperationCut :=
+  { cut with slots := cut.slots.map (shapeBranchLeaseSlot cut) }
+
+structure ShapePreparedBranch where
+  image : RustDescriptorImage
+  origin : Nat
+  row : Nat
+  lane : Nat
+  action : LocalAction
+  query : Nat → Bool → List Nat → Option (List Nat)
+  previewQuery : Nat → Bool → List Nat → Option (List Nat)
+
+def shapePrepareLiveBranch (choreo : Choreo) (images : List RustDescriptorImage)
+    (context : ShapeCallContext) : Except String ShapePreparedBranch := do
+  let state := context.state
+  let cut := state.cut
+  let target := cut.target
+  let some image := resolveUnique? (images.filter (·.role == state.progress.actor))
+    | throw "live branch has no unique actual resident image"
+  let some preview := context.preview | throw "live branch has no actual offer evidence"
+  unless preview.contentKey == state.contentKey && target.whole &&
+      cut.matches image && cut.previewsMatch image && state.progress.fault.isNone do
+    throw "live branch changed its actual cut or has invalid observation metadata"
+  let some slot := resolveUnique? (cut.slots.filter
+      (fun slot => slot.key == (target.view, target.lane)))
+    | throw "live branch has no unique actual operation slot"
+  let some view := resolveUnique? (state.progress.views.filter (·.role == target.view))
+    | throw "live branch has no unique actual logical view"
+  -- Check the observed branch lease before any normalization. No synthetic
+  -- idle cut may supply a missing live branch, offered row, or source receipt.
+  unless slot.phase == .routeBranch && view.operation == .routeBranch &&
+      (transitionPublicOperation slot.phase .beginBranchRecv).lease == .held do
+    throw "actual operation is not a live receive-capable branch lease"
+  let some origin := slot.offeredEvent | throw "live branch has no actual source occurrence"
+  let some row := resolveUnique? ((List.range image.eventCount).filter
+      (fun row => image.eventEffIndex? row == some origin &&
+        image.eventView? row == some target.view))
+    | throw "live branch does not identify one actual source row"
+  let some lane := image.eventLane? row | throw "offered source row has no lane"
+  let some action := image.eventAction? row | throw "offered source row has no action"
+  unless target.ownedLanes.contains lane &&
+      decide (target.start ≤ origin ∧ origin < target.stop) do
+    throw "live branch source is outside its actual owned lanes or region"
+  let queryCut := shapeBranchQueryCut cut
+  unless queryCut.targetPhase? == some .idle && queryCut.hasOtherActive == cut.hasOtherActive do
+    throw "branch lease normalization changed another operation"
+  -- Progress, custody, choices, reentry epochs, retained rolls and credits are
+  -- the original observations. Only the already-verified target lease changes.
+  let some query := queryCut.sourceQueries? image choreo state.progress
+      state.retainedRolls state.creditedRolls state.borrowReentry
+    | throw "live branch has invalid source-cut evidence"
+  let some previewQuery := queryCut.sourceQueries? image choreo state.progress
+      state.retainedRolls state.creditedRolls state.borrowReentry true
+    | throw "live branch has invalid preview/source evidence"
+  pure { image, origin, row, lane, action, query, previewQuery }
+
+def shapeCheckLiveBranch (source : Source) (prepared : ShapePreparedBranch)
+    (context : ShapeCallContext) (queued : List (List Nat))
+    (attempt : ShapeAttempt) (answer : ShapeBranchAnswer)
+    (commit : Option (Nat × Nat)) : Except String Unit := do
+  unless context.prefix == attempt.prefix && context.prefixChoices == attempt.prefixChoices &&
+      context.input == attempt.choice && shapeObservedCommands context.commits == attempt.prefix do
+    throw "live branch cut disagrees with the actual replayed prefix and input"
+  let some requested := shapeMessage? source attempt.event | throw "missing live-branch query contract"
+  let some offered := shapeMessage? source prepared.origin | throw "missing actual offered source"
+  unless context.state.cut.target.view == requested.receiver.role &&
+      answer.label == some prepared.action.label do
+    throw "live branch has the wrong logical view or label"
+  let previewReceive := match prepared.action with | .recv .. => true | _ => false
+  let some offeredRows := prepared.previewQuery prepared.origin previewReceive attempt.choice
+    | throw "invalid actual live-offer source query"
+  unless offeredRows.contains prepared.row do
+    throw "actual live offer names an ineligible source occurrence"
+  let some candidates := prepared.query attempt.event true attempt.choice
+    | throw "invalid live-branch receive source query"
+  let ready ← ProtocolCutEvidence.fixtureReadyRows prepared.image
+      context.state.cut.target.view queued true candidates
+  let incoming := match prepared.action with | .send .. => false | _ => true
+  let permitted := incoming && shapeMatchesRequest requested offered true &&
+    context.payloadAvailable && ready.contains prepared.row
+  unless answer.accepted == permitted do
+    throw s!"live branch/source mismatch: event={attempt.event} offered={prepared.origin} runtime={answer.accepted} source={permitted}"
+  unless commit == (if permitted then some (prepared.origin, prepared.lane) else none) do
+    throw "live branch committed another source occurrence or lane"
+
 def shapeExpandRows (word : List Nat) (inputs : List (List Nat)) :
     List ShapeRequest → List (Bool × List (Nat × Bool)) → List ShapeAttempt
   | (choice, event, receive) :: questions, (accepted, parked) :: answers =>
@@ -2755,6 +2856,8 @@ def main (args : List String) : IO UInt32 := do
       frames := frames.push queued
     let mut queryCache : Std.HashMap (String × Nat × Bool × List Nat) (List Nat) := {}
     let mut previewCache : Std.HashMap (String × Nat × Bool × List Nat) (List Nat) := {}
+    let mut liveBranchCache : Std.HashMap String ShapePreparedBranch := {}
+    let mut liveBranchChecked := 0
     let mut usedContexts : Std.HashSet Nat := {}
     unless ((shapeResolvers source 0).map Prod.snd).mergeSort (· ≤ ·) == List.range input.resolvers do
       throw (IO.userError s!"shape {input.name}: missing or duplicate resolver assignments")
@@ -2811,11 +2914,12 @@ def main (args : List String) : IO UInt32 := do
           throw (IO.userError s!"shape {input.name}: invalid replayed resolver inputs")
         let key := (observed.prefix, observed.prefixChoices)
         unless missing.contains key && observed.answers.size == questions.length &&
-            observed.cuts.size == questions.length do
+            observed.cuts.size == questions.length && observed.branches.size == questions.length do
           throw (IO.userError s!"shape {input.name}: incomplete probe inventory; unknown, duplicate or missing probe group")
         missing := missing.erase key
-        let attempts := ((shapeExpandRows observed.prefix observed.prefixChoices questions observed.answers.toList).zip
-          observed.cuts.toList).map fun (attempt, cuts) => { attempt with cuts }
+        let attempts := (((shapeExpandRows observed.prefix observed.prefixChoices questions observed.answers.toList).zip
+          observed.cuts.toList).zip observed.branches.toList).map
+            fun ((attempt, cuts), branch) => { attempt with cuts, branch }
         attemptGroups := (observed.prefix, attempts) :: attemptGroups
       if attemptGroups.isEmpty then break
       attemptGroups := attemptGroups.reverse
@@ -2829,6 +2933,34 @@ def main (args : List String) : IO UInt32 := do
         for attempt in attempts do
           checked := checked + 1
           if !attempt.prefix.isEmpty then continuations := continuations + 1
+          let some requested := shapeMessage? source attempt.event
+            | throw (IO.userError "missing branch-domain source contract")
+          let localContract := attempt.receive && (source.messageEntries 0).any fun (_, message) =>
+            message.sender == message.receiver && shapeMatchesRequest requested message true
+          unless attempt.branch.isSome == localContract do
+            throw (IO.userError "missing or extra live-branch query in the unchanged source domain")
+          if let some answer := attempt.branch then
+            liveBranchChecked := liveBranchChecked + 1
+            match answer.label, answer.cut with
+            | none, none =>
+                if answer.accepted then throw (IO.userError "live branch accepted without an actual offer")
+            | some _, some (id, commit) =>
+                let some context := contexts[id]? | throw (IO.userError "missing live-branch actual cut")
+                let key := context.state.contentKey
+                unless context.preview.any (fun preview => preview.contentKey == key) do
+                  throw (IO.userError "live branch has no matching actual preview evidence")
+                let prepared ← match liveBranchCache.get? key with
+                  | some prepared => pure prepared
+                  | none => match shapePrepareLiveBranch choreo images context with
+                    | .ok prepared => pure prepared
+                    | .error reason => throw (IO.userError reason)
+                liveBranchCache := liveBranchCache.insert key prepared
+                let some queued := frames[id]? | throw (IO.userError "missing live-branch FIFO evidence")
+                match shapeCheckLiveBranch source prepared context queued attempt answer commit with
+                | .ok () => pure ()
+                | .error reason => throw (IO.userError reason)
+                usedContexts := usedContexts.insert id
+            | _, _ => throw (IO.userError "live branch label/cut evidence is incomplete")
           let parked ← match attempt.parked with
             | [] =>
                 unless attempt.cuts.2.isNone do throw (IO.userError "unexpected parked call cut")
@@ -2966,6 +3098,7 @@ def main (args : List String) : IO UInt32 := do
       unless shapePrefixHasBlockedCall blockedCalls word history do
         throw (IO.userError s!"shape {input.name}: incomplete probe inventory; missing prefix={word} inputs={history}")
     unless usedContexts.size == contexts.size do throw (IO.userError "unreferenced whole-call evidence")
+    IO.eprintln s!"shape {input.name}: additional live-branch queries={liveBranchChecked}, original direct/parked inventory retained"
     unless parkedRuntimeOnly == 0 && parkedModelOnly == 0 do
       IO.println s!"Parked previews/source mismatch: runtime-only={parkedRuntimeOnly} model-only={parkedModelOnly}"
     unless runtimeOnly == 0 && modelOnly == 0 do

@@ -1,0 +1,69 @@
+   Compiling serde_core v1.0.228
+   Compiling proc-macro2 v1.0.103
+   Compiling quote v1.0.41
+   Compiling unicode-ident v1.0.20
+   Compiling syn v2.0.108
+   Compiling serde v1.0.228
+   Compiling target-triple v0.1.4
+   Compiling serde_json v1.0.145
+   Compiling winnow v0.7.13
+   Compiling toml_parser v1.0.4
+   Compiling serde_spanned v1.0.3
+   Compiling toml_datetime v0.7.3
+   Compiling toml_writer v1.0.4
+   Compiling ryu v1.0.20
+   Compiling memchr v2.7.6
+   Compiling libc v0.2.177
+   Compiling itoa v1.0.15
+   Compiling toml v0.9.8
+   Compiling hibana-runtime-macros v0.1.0 (/workspace/scratch/e8f2482efa8e/hibana-runtime/macros)
+   Compiling serde_derive v1.0.228
+   Compiling termcolor v1.4.1
+   Compiling glob v0.3.3
+   Compiling trybuild v1.0.112
+   Compiling hibana-runtime v0.1.0 (/workspace/scratch/e8f2482efa8e/hibana-runtime)
+   Compiling static_assertions v1.1.0
+   Compiling hibana v0.10.0 (/workspace/scratch/e8f2482efa8e/hibana)
+    Finished `test` profile [unoptimized] target(s) in 2m 41s
+     Running unittests src/lib.rs (/tmp/choreofix-15m16h-target/debug/build/hibana/912e120cd13e3a0f/out/hibana-912e120cd13e3a0f)
+
+running 35 tests
+test g::source::ownership::actors::reentry::entry_owners_tests::an_unknown_entry_preserves_the_same_choice_and_selected_actor ... ok
+test g::source::ownership::actors::reentry::entry_owners_tests::cached_and_demand_driven_traversals_agree_across_actor_and_key_boundaries ... ok
+test g::source::ownership::actors::reentry::entry_owners_tests::component_collisions_fall_back_and_keep_the_first_reentry_conflict ... ok
+test g::source::ownership::actors::reentry::entry_owners_tests::entry_owner_refinement_requires_the_actual_roll_ancestor_selection ... ok
+test g::source::ownership::actors::reentry::entry_owners_tests::fixed_entry_owners_are_shared_by_body_and_guard_under_later_refinements ... ok
+test g::source::ownership::actors::reentry::entry_owners_tests::role_slots_require_the_full_component_and_preserve_actor_255 ... ok
+test g::source::ownership::actors::reentry::tests::a_conditional_return_receiver_still_requires_its_actual_choice ... ok
+test g::source::ownership::actors::reentry::tests::a_different_component_with_the_same_role_still_needs_fresh_permission ... ok
+test g::source::ownership::actors::reentry::tests::a_known_return_receiver_does_not_need_the_sender_choice ... ok
+test g::source::ownership::actors::reentry::tests::a_parallel_receiver_that_holds_the_resource_couples_its_remote_origin ... ok
+test g::source::ownership::actors::reentry::tests::a_proven_permanent_guard_does_not_wait_for_optional_guards_or_returns ... ok
+test g::source::ownership::actors::reentry::tests::actor_components_include_the_entire_u8_domain_and_preserve_disjoint_components ... ok
+test g::source::ownership::actors::reentry::tests::actor_components_match_independent_reachability_for_every_three_edge_graph ... ok
+test g::source::ownership::actors::reentry::tests::an_empty_outgoing_seed_set_still_checks_the_resource_return ... ok
+test g::source::ownership::actors::reentry::tests::backward_route_join_resolves_only_demands_observed_by_earlier_actors ... ok
+test g::source::ownership::actors::reentry::tests::both_arms_check_only_their_outgoing_seeds ... ok
+test g::source::ownership::actors::reentry::tests::bounded_closure_matches_all_prior_action_edges_across_mixed_shapes ... ok
+test g::source::ownership::actors::reentry::tests::checked_owner_queries_keep_the_selected_holders_inside_and_after_a_roll ... ok
+test g::source::ownership::actors::reentry::tests::every_small_restoring_trace_matches_the_explicit_departure_check ... ok
+test g::source::ownership::actors::reentry::tests::indexed_branch_exploration_preserves_given_choices_and_checks_both_unknown_arms ... ok
+test g::source::ownership::actors::reentry::tests::indexed_presence_and_order_match_source_traversal ... ok
+test g::source::ownership::actors::reentry::tests::indexed_uses_include_each_message_position_and_distinguish_components ... ok
+test g::source::ownership::actors::reentry::tests::irrelevant_conditional_dependency_events_preserve_every_completion ... ok
+test g::source::ownership::actors::reentry::tests::merged_branch_summaries_match_explicit_paths_and_preserve_dependency_closure ... ok
+test g::source::ownership::actors::reentry::tests::only_a_resource_used_by_the_return_can_obstruct_a_fresh_visit ... ok
+test g::source::ownership::actors::reentry::tests::origin_pruning_keeps_partial_context_jumps_and_boundary_targets_exact ... ok
+test g::source::ownership::actors::reentry::tests::partial_actor_choices_can_rule_out_an_unresolved_nested_dependency ... ok
+test g::source::ownership::actors::reentry::tests::participant_coupling_is_transitive_and_does_not_supply_causal_permission ... ok
+test g::source::ownership::actors::reentry::tests::projected_receiver_uses_the_selected_holder_of_a_delegated_role ... ok
+test g::source::ownership::actors::reentry::tests::projected_transfer_receivers_merge_only_the_same_physical_owner ... ok
+test g::source::ownership::actors::reentry::tests::reentry_inspects_a_resource_only_when_it_can_depart_after_the_roll ... ok
+test g::source::ownership::actors::reentry::tests::refining_a_later_departure_reuses_the_empty_prefix ... ok
+test g::source::ownership::actors::reentry::tests::shared_dependency_demands_match_both_explicit_route_paths ... ok
+test g::source::ownership::actors::reentry::tests::subtree_closure_preserves_global_offsets_and_ignores_its_external_prefix ... ok
+test g::source::ownership::actors::reentry::tests::transfer_index_preserves_every_candidate_and_conditional_return ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 918 filtered out; finished in 1.08s
+
+validation memory: maximum_bytes=1872855040 stop_bytes=2750000000

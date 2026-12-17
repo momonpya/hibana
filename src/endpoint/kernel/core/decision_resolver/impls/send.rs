@@ -132,7 +132,9 @@ where
     pub(in crate::endpoint::kernel::core) fn resolve_dynamic_resolver_for_send_preview(
         &self,
         resolver: DynamicRouteResolver,
-    ) -> SendResult<crate::session::cluster::core::DecisionArm> {
+        target_label: u8,
+        target_payload: crate::eff::EventPayload,
+    ) -> SendResult<Option<crate::session::cluster::core::DecisionArm>> {
         let scope_id = resolver.scope();
         let cluster = self.context.session.cluster();
         self.context
@@ -154,7 +156,23 @@ where
                     resolver.resolver_id(),
                     resolution,
                 );
-                Ok(resolution)
+                Ok(Some(resolution))
+            }
+            Err(crate::session::cluster::error::ClusterError::ResolverUnavailable {
+                resolver_id,
+            }) => {
+                if self.temporary_resolver_unavailable_for_contract(
+                    scope_id,
+                    resolver_id,
+                    target_label,
+                    target_payload,
+                ) {
+                    self.emit_dynamic_resolver_unavailable_audit(scope_id, resolver_id);
+                    Ok(None)
+                } else {
+                    self.emit_dynamic_resolver_reject_audit(scope_id, resolver_id);
+                    Err(SendError::ResolverReject { resolver_id })
+                }
             }
             Err(crate::session::cluster::error::ClusterError::ResolverReject { resolver_id }) => {
                 self.emit_dynamic_resolver_reject_audit(scope_id, resolver_id);
@@ -167,7 +185,8 @@ where
     #[inline]
     fn send_error_from_cluster(err: crate::session::cluster::error::ClusterError) -> SendError {
         match err {
-            crate::session::cluster::error::ClusterError::ResolverReject { resolver_id } => {
+            crate::session::cluster::error::ClusterError::ResolverReject { resolver_id }
+            | crate::session::cluster::error::ClusterError::ResolverUnavailable { resolver_id } => {
                 SendError::ResolverReject { resolver_id }
             }
             crate::session::cluster::error::ClusterError::RendezvousMismatch { .. }

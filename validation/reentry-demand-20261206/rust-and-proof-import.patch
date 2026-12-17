@@ -1,0 +1,206 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index efaf798..d67ad60 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -50,6 +50,7 @@ name = "hibana-runtime"
+ version = "0.1.0"
+ dependencies = [
+  "hibana-runtime-macros",
++ "libc",
+ ]
+ 
+ [[package]]
+diff --git a/proofs/lean/Hibana.lean b/proofs/lean/Hibana.lean
+index 6335cbd..388be80 100644
+--- a/proofs/lean/Hibana.lean
++++ b/proofs/lean/Hibana.lean
+@@ -6,3 +6,4 @@ import Hibana.OfferDelegation
+ import Hibana.PeerCodecAgreement
+ import Hibana.PhysicalProtocolFamily
+ import Hibana.QualifiedProduction
++import Hibana.ReentryDemandPruning
+diff --git a/src/g/source/ownership/actors/reentry.rs b/src/g/source/ownership/actors/reentry.rs
+index 4517226..efc543a 100644
+--- a/src/g/source/ownership/actors/reentry.rs
++++ b/src/g/source/ownership/actors/reentry.rs
+@@ -1696,6 +1696,17 @@ impl<const E: usize> Checker<'_, E> {
+         path: &Context<'_>,
+     ) -> Result<(), Scope> {
+         let pair = self.events[event];
++        // A conditional owner outside the demand cannot seed this event in
++        // any completion of the current path. Do not split that unrelated
++        // choice and rerun the complete dependency closure. Concrete pairs
++        // keep the direct bitset path below.
++        if needed[event] == 0
++            && (pair.sender.0 >= 256 || pair.receiver.0 >= 256)
++            && !self.may_use_actor(pair.sender, incoming, path)
++            && !self.may_use_actor(pair.receiver, incoming, path)
++        {
++            return Ok(());
++        }
+         let sender = if (pair.sender.0 as usize) < ACTOR_COUNT {
+             pair.sender.0 as usize
+         } else {
+diff --git a/src/g/source/ownership/actors/reentry/tests.rs b/src/g/source/ownership/actors/reentry/tests.rs
+index 402f0ea..a6680a6 100644
+--- a/src/g/source/ownership/actors/reentry/tests.rs
++++ b/src/g/source/ownership/actors/reentry/tests.rs
+@@ -1,6 +1,158 @@
+ use super::super::super::{Message, validate};
+ use super::*;
+ 
++#[test]
++fn irrelevant_conditional_dependency_events_preserve_every_completion() {
++    let leaf = Source::Send(Message {
++        from: EndpointKey {
++            component: 0,
++            role: 4,
++        },
++        to: EndpointKey {
++            component: 0,
++            role: 5,
++        },
++        label: 1,
++        payload: Payload::Wire { schema: 0 },
++    });
++    let choice = Source::route(&leaf, &leaf, None);
++    let source = Source::seq(&choice, &leaf);
++    let scope = Scope {
++        start: 0,
++        split: 1,
++        stop: 2,
++    };
++    let messages = wire_events::<3>(&source);
++    let actors = [0u16, 1, 127, 255];
++    let initial = Context::new(&[]);
++    let mut compared = 0;
++    for encoded in 0..256usize {
++        let senders = [actors[encoded & 3], actors[(encoded >> 2) & 3]];
++        let receivers = [actors[(encoded >> 4) & 3], actors[(encoded >> 6) & 3]];
++        let image = ActorImage::<3, 2>::causal_fixture(
++            &[[4, 5], [4, 5], [256, 257]],
++            &[(scope, senders), (scope, receivers)],
++        );
++        let checker = Checker::wire_fixture(&source, &image, &messages);
++        for mask in 0..16u8 {
++            let mut demand = [0u64; ACTOR_WORDS];
++            for (bit, actor) in actors.into_iter().enumerate() {
++                if mask & (1 << bit) != 0 {
++                    demand[actor as usize / 64] |= 1 << (actor % 64);
++                }
++            }
++            let demanded = |actor: u16| demand[actor as usize / 64] & (1 << (actor % 64)) != 0;
++            let irrelevant = senders
++                .into_iter()
++                .chain(receivers)
++                .all(|actor| !demanded(actor));
++            for seed in 0..4u8 {
++                let mut partial_needed = [0, 0, seed];
++                let mut partial_demand = demand;
++                let partial_result =
++                    checker.dependency_event(2, &mut partial_needed, &mut partial_demand, &initial);
++                if seed == 0 && irrelevant {
++                    assert_eq!(partial_result, Ok(()));
++                    assert_eq!(partial_needed, [0, 0, seed]);
++                    assert_eq!(partial_demand, demand);
++                } else {
++                    // A potentially relevant unknown owner is still resolved
++                    // by the original source choice, never guessed or merged.
++                    assert_eq!(partial_result, Err(scope));
++                }
++                for (index, arm) in [Arm::Left, Arm::Right].into_iter().enumerate() {
++                    let path = initial.select(Selection { scope, arm });
++                    let sender = senders[index];
++                    let receiver = receivers[index];
++                    let receive = seed & 2 != 0 || demanded(receiver);
++                    let send = seed & 1 != 0 || demanded(sender) || receive;
++                    let expected_bits = u8::from(send) | (u8::from(receive) << 1);
++                    let mut expected_demand = demand;
++                    for (required, actor) in [(send, sender), (receive, receiver)] {
++                        if required {
++                            expected_demand[actor as usize / 64] |= 1 << (actor % 64);
++                        }
++                    }
++                    let mut needed = [0, 0, seed];
++                    let mut incoming = demand;
++                    assert_eq!(
++                        checker.dependency_event(2, &mut needed, &mut incoming, &path),
++                        Ok(())
++                    );
++                    assert_eq!(needed, [0, 0, expected_bits]);
++                    assert_eq!(incoming, expected_demand);
++                    compared += 1;
++                }
++            }
++        }
++    }
++    assert_eq!(compared, 32_768);
++}
++
++#[test]
++fn partial_actor_choices_can_rule_out_an_unresolved_nested_dependency() {
++    let leaf = Source::Send(Message {
++        from: EndpointKey {
++            component: 0,
++            role: 4,
++        },
++        to: EndpointKey {
++            component: 0,
++            role: 5,
++        },
++        label: 1,
++        payload: Payload::Wire { schema: 0 },
++    });
++    let inner = Source::route(&leaf, &leaf, None);
++    let choice = Source::route(&inner, &leaf, None);
++    let source = Source::seq(&choice, &leaf);
++    let inner_scope = Scope {
++        start: 0,
++        split: 1,
++        stop: 2,
++    };
++    let outer_scope = Scope {
++        start: 0,
++        split: 2,
++        stop: 3,
++    };
++    let messages = wire_events::<4>(&source);
++    let image = ActorImage::<4, 3>::causal_fixture(
++        &[[4, 5], [4, 5], [4, 5], [257, 258]],
++        &[
++            (inner_scope, [0, 1]),
++            (outer_scope, [256, 255]),
++            (outer_scope, [2, 3]),
++        ],
++    );
++    let checker = Checker::wire_fixture(&source, &image, &messages);
++    let initial = Context::new(&[]);
++    let mut needed = [0; 4];
++    let mut incoming = [1, 0, 0, 0];
++    assert_eq!(
++        checker.dependency_event(3, &mut needed, &mut incoming, &initial),
++        Err(outer_scope)
++    );
++    let excluded = initial.select(Selection {
++        scope: outer_scope,
++        arm: Arm::Right,
++    });
++    assert_eq!(
++        checker.dependency_event(3, &mut needed, &mut incoming, &excluded),
++        Ok(())
++    );
++    assert_eq!(needed, [0; 4]);
++    assert_eq!(incoming, [1, 0, 0, 0]);
++    let included = initial.select(Selection {
++        scope: outer_scope,
++        arm: Arm::Left,
++    });
++    assert_eq!(
++        checker.dependency_event(3, &mut needed, &mut incoming, &included),
++        Err(inner_scope)
++    );
++}
++
+ #[test]
+ fn indexed_uses_include_each_message_position_and_distinguish_components() {
+     let key = EndpointKey {

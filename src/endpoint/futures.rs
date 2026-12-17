@@ -10,8 +10,51 @@ pub(crate) struct RawOfferFuture<'e, 'r, const ROLE: u8> {
     pub(super) endpoint: super::target::OperationTarget<'e, 'r, ROLE, OfferFutureLease>,
 }
 
-pub(crate) struct OfferFuture<'e, 'r, const ROLE: u8> {
+/// Sealed-in-crate selectors are reconstructed from message types per poll.
+/// A future stores no extra policy pointer, schema or protocol progress state.
+pub(crate) trait StaticOfferInterest {
+    fn mode() -> super::OfferMode;
+}
+
+pub(crate) struct AllOfferInterest;
+pub(crate) struct IncomingOfferInterest;
+pub(crate) struct IncomingForInterest<Messages>(core::marker::PhantomData<fn() -> Messages>);
+pub(crate) struct IncomingExceptInterest<Messages>(core::marker::PhantomData<fn() -> Messages>);
+pub(crate) struct WithSendInterest<M>(core::marker::PhantomData<fn() -> M>);
+
+impl StaticOfferInterest for AllOfferInterest {
+    fn mode() -> super::OfferMode {
+        super::OfferMode::All
+    }
+}
+
+impl StaticOfferInterest for IncomingOfferInterest {
+    fn mode() -> super::OfferMode {
+        super::OfferMode::Incoming
+    }
+}
+
+impl<Messages: super::MessageSet> StaticOfferInterest for IncomingExceptInterest<Messages> {
+    fn mode() -> super::OfferMode {
+        super::OfferMode::IncomingExcept(super::interest::matches::<Messages>)
+    }
+}
+
+impl<Messages: super::MessageSet> StaticOfferInterest for IncomingForInterest<Messages> {
+    fn mode() -> super::OfferMode {
+        super::OfferMode::IncomingExcept(super::interest::not_matches::<Messages>)
+    }
+}
+
+impl<Messages: super::MessageSet> StaticOfferInterest for WithSendInterest<Messages> {
+    fn mode() -> super::OfferMode {
+        super::OfferMode::WithSend(super::interest::matches::<Messages>)
+    }
+}
+
+pub(crate) struct OfferFuture<'e, 'r, const ROLE: u8, Interest = AllOfferInterest> {
     pub(super) raw: RawOfferFuture<'e, 'r, ROLE>,
+    pub(super) interest: core::marker::PhantomData<fn() -> Interest>,
 }
 
 pub(crate) struct BranchRecvFuture<'e, 'r, const ROLE: u8, M>

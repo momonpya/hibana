@@ -296,6 +296,15 @@ impl LocalEventProgram {
         self.rows().find_view_lane_step(view, lane, start, inspect)
     }
 
+    pub(crate) fn view_lane_step_searcher<'a>(
+        &'a self,
+        view: u8,
+        lane: u8,
+        inspect: impl FnMut(usize) -> core::ops::ControlFlow<(), usize> + 'a,
+    ) -> impl FnMut(usize) -> Option<usize> + 'a {
+        self.rows().view_lane_step_searcher(view, lane, inspect)
+    }
+
     pub(crate) fn roll_offer_heads(&self, view: u8, lane: u8) -> impl Iterator<Item = usize> + '_ {
         self.rows().roll_offer_heads(view, lane)
     }
@@ -311,6 +320,13 @@ impl LocalEventProgram {
         Some((scope, events))
     }
 
+    /// The same checked row's scope, minimum and local end, when the caller
+    /// already has its slot. The constructor checks the source boundary.
+    #[inline(always)]
+    pub(crate) fn roll_scope_minimum_by_slot(&self, slot: usize) -> Option<(ScopeId, bool, usize)> {
+        self.rows().roll_scope_minimum_by_slot(slot)
+    }
+
     #[inline(always)]
     pub(crate) fn roll_scope_slot(&self, scope_id: ScopeId) -> Option<usize> {
         if scope_id.is_none() || !matches!(scope_id.kind(), Some(ScopeKind::Roll)) {
@@ -321,8 +337,8 @@ impl LocalEventProgram {
         let mut high = self.footprint().roll_scope_count;
         while low < high {
             let middle = low + (high - low) / 2;
-            let row = crate::invariant_some(self.rows().roll_scope_row(middle));
-            match row.scope().local_ordinal().cmp(&target) {
+            let ordinal = crate::invariant_some(self.rows().roll_scope_ordinal(middle));
+            match ordinal.cmp(&target) {
                 core::cmp::Ordering::Less => low = middle + 1,
                 core::cmp::Ordering::Greater => high = middle,
                 core::cmp::Ordering::Equal => return Some(middle),
@@ -335,6 +351,13 @@ impl LocalEventProgram {
     pub(crate) fn roll_scope_row(&self, scope_id: ScopeId) -> Option<LocalEventRowSet> {
         self.roll_scope_row_by_slot(self.roll_scope_slot(scope_id)?)
             .map(|(_, row)| row)
+    }
+
+    #[inline(always)]
+    pub(crate) fn roll_scope_allows_empty(&self, scope_id: ScopeId) -> bool {
+        self.roll_scope_slot(scope_id)
+            .and_then(|slot| self.rows().roll_scope_row(slot))
+            .is_some_and(|row| row.allows_empty())
     }
 
     pub(crate) fn roll_retirement_witness(&self, scope_id: ScopeId) -> Option<usize> {
@@ -395,6 +418,23 @@ impl LocalEventProgram {
 
     pub(crate) fn owned_receipt(&self, index: usize) -> (u16, Option<u16>) {
         self.rows().owned_receipt(index)
+    }
+
+    pub(crate) fn positive_entry_receipts(
+        &self,
+        head: usize,
+        later: usize,
+    ) -> Option<(u8, usize, PackedLaneRange)> {
+        self.rows().positive_entry_receipts(head, later)
+    }
+
+    pub(crate) fn positive_entry_receipt_choice(
+        &self,
+        departure: usize,
+        receipt: usize,
+    ) -> Option<(ScopeId, u8)> {
+        self.rows()
+            .positive_entry_receipt_choice(departure, receipt)
     }
 
     #[inline(always)]

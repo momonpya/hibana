@@ -1,5 +1,5 @@
 use crate::endpoint::{
-    Endpoint, RouteBranch, futures::BranchRecvFuture, futures::OfferFuture,
+    Endpoint, RouteBranch, futures, futures::BranchRecvFuture, futures::OfferFuture,
     futures::OfferFutureLease, futures::RawOfferFuture, futures::RawRecvFuture,
     futures::RecvFuture, futures::RecvFutureLease, kernel, send,
 };
@@ -68,6 +68,25 @@ fn message_type_variation_does_not_change_future_layout() {
     assert_eq!(size_of::<DecodeFut>(), size_of::<DecodeFutU8>());
     assert_eq!(size_of::<DecodeFut>(), size_of::<DecodeFutU64>());
     assert_eq!(size_of::<DecodeFut>(), size_of::<DecodeFutBytes>());
+    // Typed interest is a static parameter, not a stored schema or callback.
+    type Incoming = OfferFuture<'static, 'static, 0, futures::IncomingOfferInterest>;
+    type TypedU8 =
+        OfferFuture<'static, 'static, 0, futures::WithSendInterest<crate::g::Msg<1, u8>>>;
+    type TypedBytes =
+        OfferFuture<'static, 'static, 0, futures::WithSendInterest<crate::g::Msg<2, [u8; 32]>>>;
+    type TypedSet = OfferFuture<
+        'static,
+        'static,
+        0,
+        futures::WithSendInterest<(crate::g::Msg<1, u8>, crate::g::Msg<2, [u8; 32]>)>,
+    >;
+    assert_eq!(
+        size_of::<OfferFuture<'static, 'static, 0>>(),
+        size_of::<Incoming>()
+    );
+    assert_eq!(size_of::<Incoming>(), size_of::<TypedU8>());
+    assert_eq!(size_of::<TypedU8>(), size_of::<TypedBytes>());
+    assert_eq!(size_of::<TypedBytes>(), size_of::<TypedSet>());
 }
 
 #[test]

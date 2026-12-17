@@ -31,10 +31,11 @@ pub(super) const fn erase_scope_event(event: ScopeEvent) -> DescriptorScopeEvent
     }
 }
 
-/// Injective compact tag for the two descriptor-resident marker fields.
+/// Injective compact tag for boundary, reentry and immutable source minimum.
 pub(super) const fn scope_marker_identity_tag(
     event: DescriptorScopeEvent,
     reentry: ReentryMark,
+    allows_empty: bool,
 ) -> u8 {
     let event = match event {
         DescriptorScopeEvent::Enter => 0,
@@ -45,7 +46,7 @@ pub(super) const fn scope_marker_identity_tag(
         ReentryMark::SinglePass => 0,
         ReentryMark::Reentrant => 1,
     };
-    event | (reentry << 2)
+    event | (reentry << 2) | if allows_empty { 8 } else { 0 }
 }
 
 pub(crate) struct ProgramImageBytes<const N: usize> {
@@ -287,7 +288,11 @@ impl<const N: usize> ProgramImageBytes<N> {
         self.write_u16(out + 2, marker.scope_id.raw());
         self.write_u8(
             out + 4,
-            scope_marker_identity_tag(erase_scope_event(marker.event), marker.reentry),
+            scope_marker_identity_tag(
+                erase_scope_event(marker.event),
+                marker.reentry,
+                marker.roll_allows_empty(),
+            ),
         );
     }
 
@@ -302,9 +307,9 @@ impl<const N: usize> ProgramImageBytes<N> {
         }
         let [(arm0_start, _), _] =
             route_arm_ranges_from_first_enter(scope_markers, route_enter_marker_idx);
-        // Source validation proves a common owner for implicit first sends,
-        // and one exact logical view when a resolver is present. Keep a
-        // canonical view reference, without adding another authority table.
+        // Source validation proves an exact common owner expression for
+        // every first-visible sender. This byte retains the canonical source
+        // view; runtime derives each invoking head from the source index.
         eff_list.atom_at(arm0_start).from
     }
 

@@ -1,5 +1,6 @@
 import Hibana.PublicOperationCut
 import Hibana.ActorCandidateAdmission
+import Hibana.CoownedControllerHeads
 
 namespace Hibana
 open EndpointDelegation
@@ -56,6 +57,108 @@ theorem unambiguous_send_candidates_empty (arms : Nat → List ParallelArm)
         have conflict := List.any_eq_true.mpr (allConflict row candidate)
         simp [conflict] at allowed
 
+/-- An occurrence outside every source roll cannot acquire a fresh choice in
+another visit. This reads the canonical source intervals, not raw readiness or
+the presence of unrelated repetitions elsewhere in the actor image. -/
+def sourceEventNonrepeating (source : CanonicalProgramSource) (event : Nat) : Bool :=
+  event < source.atoms.length && !(List.range source.markers.length).any fun index =>
+    match source.markers[index]? with
+    | none => false
+    | some marker => marker.scope / 8192 == 1 && marker.tag % 4 == 0 &&
+        marker.offset ≤ event &&
+        event < scopeSegmentEnd source.markers index source.atoms.length marker
+
+/-- Alias liveness is deliberately weaker than readiness. A repeated alias is
+retained even if this visit currently excludes it. An unknown choice also stays
+live. Only a nonrepeating, committed incompatible branch is removed. -/
+def permanentChoiceAliasLive (nonrepeating : Bool) (path : List (Nat × Nat))
+    (selected : Nat → Option RouteArm) : Bool :=
+  !nonrepeating || routePathAllows path selected (fun _ => none)
+
+def sourceParallelAliasLive (source : CanonicalProgramSource)
+    (selected : Nat → Option RouteArm) (event : Nat) : Bool :=
+  match canonicalEventRoutePath? source event with
+  | none => true
+  | some path => permanentChoiceAliasLive (sourceEventNonrepeating source event) path selected
+
+theorem a_repeatable_parallel_alias_is_never_removed
+    (path : List (Nat × Nat)) (selected : Nat → Option RouteArm) :
+    permanentChoiceAliasLive false path selected = true := by
+  simp [permanentChoiceAliasLive]
+
+theorem a_compatible_parallel_alias_is_never_removed
+    (nonrepeating : Bool) (path : List (Nat × Nat))
+    (selected : Nat → Option RouteArm)
+    (compatible : routePathAllows path selected (fun _ => none) = true) :
+    permanentChoiceAliasLive nonrepeating path selected = true := by
+  simp [permanentChoiceAliasLive, compatible]
+
+theorem an_unknown_parallel_choice_is_never_removed
+    (nonrepeating : Bool) (path : List (Nat × Nat)) :
+    permanentChoiceAliasLive nonrepeating path (fun _ => none) = true := by
+  apply a_compatible_parallel_alias_is_never_removed
+  apply matching_choice_history_allows_route_path
+  intro scope arm member chosen selected
+  simp at selected
+
+theorem an_excluded_nonrepeating_parallel_alias_is_removed
+    {path : List (Nat × Nat)} {selected : Nat → Option RouteArm}
+    {scope arm : Nat} {chosen : RouteArm}
+    (member : (scope, arm) ∈ path)
+    (committed : selected scope = some chosen)
+    (different : encodeRouteArm chosen ≠ arm) :
+    permanentChoiceAliasLive true path selected = false := by
+  have excluded := committed_route_choice_cannot_be_overridden_by_preview
+    member committed different (fun _ => none)
+  simp [permanentChoiceAliasLive, excluded]
+
+theorem removing_an_alias_requires_nonrepetition_and_incompatible_history
+    {nonrepeating : Bool} {path : List (Nat × Nat)}
+    {selected : Nat → Option RouteArm}
+    (removed : permanentChoiceAliasLive nonrepeating path selected = false) :
+    nonrepeating = true ∧ routePathAllows path selected (fun _ => none) = false := by
+  cases nonrepeating <;> simp_all [permanentChoiceAliasLive]
+
+theorem filtering_permanent_aliases_preserves_existing_admission
+    (arms : Nat → List ParallelArm) (live candidates : List Nat)
+    (keep : Nat → Bool) {row : Nat}
+    (admitted : row ∈ unambiguousSendCandidates arms live candidates) :
+    row ∈ unambiguousSendCandidates arms (live.filter keep) candidates := by
+  obtain ⟨candidate, clear⟩ := List.mem_filter.mp admitted
+  apply List.mem_filter.mpr
+  refine ⟨candidate, ?_⟩
+  have noConflict : live.any (fun other => oppositeParallelArms (arms row) (arms other)) = false := by
+    simpa using clear
+  have filteredClear : (live.filter keep).any
+      (fun other => oppositeParallelArms (arms row) (arms other)) = false := by
+    apply Bool.eq_false_iff.mpr
+    intro conflict
+    obtain ⟨other, member, opposite⟩ := List.any_eq_true.mp conflict
+    have original : live.any (fun other => oppositeParallelArms (arms row) (arms other)) = true := List.any_eq_true.mpr
+      ⟨other, (List.mem_filter.mp member).1, opposite⟩
+    simp [noConflict] at original
+  simp [filteredClear]
+
+theorem a_retained_parallel_conflict_still_rejects_the_send
+    (arms : Nat → List ParallelArm) (live candidates : List Nat)
+    (keep : Nat → Bool) {row other : Nat}
+    (member : other ∈ live) (retained : keep other = true)
+    (opposite : oppositeParallelArms (arms row) (arms other) = true) :
+    row ∉ unambiguousSendCandidates arms (live.filter keep) candidates := by
+  intro admitted
+  have clear := (List.mem_filter.mp admitted).2
+  have conflict : (live.filter keep).any
+      (fun other => oppositeParallelArms (arms row) (arms other)) = true := List.any_eq_true.mpr
+    ⟨other, List.mem_filter.mpr ⟨member, retained⟩, opposite⟩
+  simp [conflict] at clear
+
+theorem alias_filter_does_not_create_a_ready_candidate
+    (arms : Nat → List ParallelArm) (live candidates : List Nat)
+    (keep : Nat → Bool) {row : Nat}
+    (admitted : row ∈ unambiguousSendCandidates arms (live.filter keep) candidates) :
+    row ∈ candidates :=
+  (List.mem_filter.mp admitted).1
+
 /-- A whole typed send must resolve to a source arm in addition to having an
 enabled occurrence. A live offer identifies its exact occurrence for resumption.
 Without one, live aliases may conflict even if they cannot make progress
@@ -75,7 +178,11 @@ def PublicOperationCut.wholeSendCandidates? (cut : PublicOperationCut)
   let sourceArms := choreo.globalEventParallelArms.toArray
   let arms := fun row => ((image.eventEffIndex? row).bind (sourceArms[·]?)).getD []
   let completed := before.progress.toArray
-  let live := matching.filter fun row => repeatable || !(completed[row]?.getD false)
+  let source := canonicalProgramSource choreo
+  let live := matching.filter fun row =>
+    (repeatable || !(completed[row]?.getD false)) &&
+      ((image.eventEffIndex? row).map
+        (sourceParallelAliasLive source before.doneState.selected)).getD true
   pure (unambiguousSendCandidates arms live ready)
 
 /-- The handle's copied epoch identifies a preparation for this borrow, not
@@ -292,21 +399,22 @@ theorem a_nested_candidate_cannot_replace_a_held_parent_choice
 /-- Only a fresh outgoing controller operation consults these callback
 inputs. A retained preview and a committed choice both keep their knowledge.
 Receives get their new branch evidence from the actual wire head instead. -/
-def publicQueryInputAgrees (source : CanonicalProgramSource) (cut : PublicOperationCut)
+def publicQueryInputAgrees (choreo : Choreo) (cut : PublicOperationCut)
     (choices : List (List (Nat × Nat)))
     (before : ActorProgressObservation)
     (row : DecodedActorRow) (input : List Nat) : Bool :=
   if row.actionId.side = .receive then true else
+  let source := canonicalProgramSource choreo
   match canonicalEventRoutePath? source row.actionId.event with
   | none => false
   | some memberships => memberships.all fun (scope, arm) =>
-    match source.resolvers.find? (fun resolver => resolver.scope == scope) with
+    match CoownedController.sourceRouteSite? choreo scope with
     | none => false
-    | some resolver => match resolver.authority with
-      | .intrinsic => true
-      | .dynamic id => resolver.controller != some cut.target.view ||
-          (before.doneState.selected scope).isSome || previewKnowsQueryScope choices scope ||
-          arm == (if input.contains id then 1 else 0)
+    | some site => match site.resolver with
+      | none => true
+      | some id => CoownedController.dynamicInputAgrees (site.hasHeadView cut.target.view)
+          (before.doneState.selected scope)
+          (choices.any fun entries => entries.any (fun entry => entry.1 == scope)) arm id input
 
 /-- Prepare the immutable source interpretation of one actual public-call
 cut once. The returned function answers every contract/input question for that
@@ -345,7 +453,7 @@ def PublicOperationCut.sourceQueries? (cut : PublicOperationCut)
         if (prepared.isNone && data.normalized.paths.any fun path =>
             (data.activeRows path).any (·.eventId == row.eventId) &&
             publicCurrentPreviewAgrees source previews before path row.actionId.event &&
-            publicQueryInputAgrees source cut previews before row input &&
+            publicQueryInputAgrees choreo cut previews before row input &&
             sourceOutgoingPriorChoicesKnown source rolls retained data path before row &&
             sourceCurrentCandidateReady image choreo retained data path before row) ||
           (data.normalized.paths.zipIdx.any fun (path, next) =>
@@ -361,7 +469,7 @@ def PublicOperationCut.sourceQueries? (cut : PublicOperationCut)
                       (preview && (image.eventAction? row.eventId).any (fun action =>
                         match action with | .send .. => false | _ => true)) &&
                     publicPreviewAgrees source previews base path &&
-                    publicQueryInputAgrees source cut previews base row input &&
+                    publicQueryInputAgrees choreo cut previews base row input &&
                     sourceOutgoingPriorChoicesKnown source rolls retainedAfter data path base row &&
                     sourceCandidateRowReady image choreo retainedAfter
                       data path base row)

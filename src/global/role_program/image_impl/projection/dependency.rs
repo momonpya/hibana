@@ -234,7 +234,30 @@ impl<'a, const E: usize> DependencyCursor<'a, E> {
         if row.is_absent_or_zero_len() {
             return;
         }
-        let candidate = CandidateKey::new(Some(enter_index), row.start(), row.end());
+        // Selected local rows can be absent, so a join cannot rely on its
+        // body to carry the saved input transitively. Keep an adjacent input
+        // when its marker is identical or the saved input is unconditional
+        // and this join is unconditional or in an existing route arm. Under
+        // that arm, its mandatory input remains required even if the body is
+        // locally empty. Keep the join's guard and the saved sibling input;
+        // conditional inputs, shared routes and gaps retain the original join.
+        let can_include_input = input.barrier.marker_index as usize == enter_index
+            || (input.barrier.marker_index != u16::MAX
+                && matches!(
+                    self.scopes
+                        .conflict(markers.at(input.barrier.marker_index as usize).scope_id),
+                    LocalConflict::Unconditional
+                )
+                && matches!(
+                    self.scopes.conflict(enter.scope_id),
+                    LocalConflict::Unconditional | LocalConflict::RouteArm { .. }
+                ));
+        let joined_start = if can_include_input && input.barrier.local_end as usize == row.start() {
+            input.barrier.local_start as usize
+        } else {
+            row.start()
+        };
+        let candidate = CandidateKey::new(Some(enter_index), joined_start, row.end());
         #[cfg(all(test, hibana_repo_tests))]
         self.update_lane_candidates_checked(enter.offset(), exit_eff, joined_lanes, candidate);
         #[cfg(not(all(test, hibana_repo_tests)))]

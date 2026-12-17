@@ -8,23 +8,24 @@ fn operation_lease_protects_only_its_owner_and_releases_after_use() {
     let actor: EndpointLeaseId = kani::any();
     let foreign_actor = EndpointLeaseId(actor.0.wrapping_add(1));
     let Some(lease) = EndpointOperationLease::try_acquire(&owner, actor) else {
-        assert!(initial != RendezvousAccessState::Available);
+        assert!(!initial.is_available());
         assert!(owner.get() == initial);
         return;
     };
-    assert!(initial == RendezvousAccessState::Available);
-    assert!(owner.get() == RendezvousAccessState::EndpointOperation(actor));
+    assert!(initial.is_available());
+    assert!(owner.get().without_wake() == RendezvousAccessState::EndpointOperation(actor));
+    assert!(owner.get().has_pending_wake() == initial.has_pending_wake());
     assert!(lease.protects(&owner, actor));
     assert!(!lease.protects(&owner, foreign_actor));
     assert!(!lease.protects(&foreign, actor));
     assert!(EndpointOperationLease::try_acquire(&owner, actor).is_none());
     assert!(foreign.get() == RendezvousAccessState::Available);
     drop(lease);
-    assert!(owner.get() == RendezvousAccessState::Available);
+    assert!(owner.get() == initial);
     let next_lease = EndpointOperationLease::try_acquire(&owner, actor);
     assert!(next_lease.is_some());
     drop(next_lease);
-    assert!(owner.get() == RendezvousAccessState::Available);
+    assert!(owner.get() == initial);
 }
 
 #[kani::proof]
@@ -50,4 +51,17 @@ fn scratch_lease_excludes_reentry_and_restores_its_exact_parent_access() {
     assert!(next_lease.is_some());
     drop(next_lease);
     assert!(owner.get() == initial);
+}
+
+#[kani::proof]
+fn cleanup_notification_survives_nested_scratch_release() {
+    let initial: RendezvousAccessState = kani::any();
+    let owner = Cell::new(initial);
+    let Some(lease) = ScratchLease::try_acquire(&owner) else {
+        return;
+    };
+    owner.set(owner.get().request_wake());
+    drop(lease);
+    assert!(owner.get() == initial.request_wake());
+    assert!(owner.get().has_pending_wake());
 }

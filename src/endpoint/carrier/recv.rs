@@ -31,7 +31,7 @@ where
             out,
         } = request;
         let mut waiters = WaiterTransfer::with_replacement(cx.waker());
-        let should_wake = unsafe {
+        unsafe {
             // SAFETY: endpoint recv polling owns the carrier endpoint slot
             // selected by `handle`; validation and payload staging stay inside
             // this recv poll callback.
@@ -57,15 +57,10 @@ where
                 |poll| {
                     let should_wake = poll.is_ready();
                     OutSlot::new(out).write(poll);
-                    should_wake
+                    ((), should_wake)
                 },
             )
         };
-        if should_wake {
-            // SAFETY: the kernel borrow ended; this receive still retains its
-            // carrier Endpoint while other logical views are notified.
-            unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
-        }
     }
 }
 

@@ -147,7 +147,8 @@ def PublicOperationCut.contractQueries? (cut : PublicOperationCut)
         | .recv .. => receive
         | .send .. => !receive
         | .local .. => !receive || cut.slots.any (fun slot =>
-            slot.view == view && slot.lane == lane && slot.offeredEvent == some source)
+            slot.key == (cut.target.view, cut.target.lane) &&
+              slot.view == view && slot.offeredEvent == some source)
       if view == cut.target.view && action.label == requested.label &&
           action.schema == requested.schema && direction &&
           decide (cut.target.start ≤ source ∧ source < cut.target.stop) &&

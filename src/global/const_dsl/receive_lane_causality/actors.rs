@@ -51,6 +51,11 @@ pub(super) struct NeedChoice {
 
 pub(super) enum ActorMap<'a, const E: usize, const D: usize> {
     Logical,
+    Unselected {
+        image: &'a SourceActorImage<E, D>,
+        events: &'a [crate::g::ActorPair],
+        repeated: Option<RollBodyRange>,
+    },
     Owned {
         image: &'a SourceActorImage<E, D>,
         events: &'a [crate::g::ActorPair],
@@ -59,9 +64,44 @@ pub(super) enum ActorMap<'a, const E: usize, const D: usize> {
     },
 }
 
-impl<const E: usize, const D: usize> ActorMap<'_, E, D> {
+impl<'a, const E: usize, const D: usize> ActorMap<'a, E, D> {
+    const fn from_paths(
+        image: &'a SourceActorImage<E, D>,
+        paths: Paths<'a>,
+        repeated: Option<RollBodyRange>,
+    ) -> Self {
+        let events = image.event_actors();
+        // Only the actual initial empty contexts omit repeated lookup.
+        // A retry adds Choice and therefore reconstructs the Owned map.
+        if matches!(
+            (paths.shared, paths.current, paths.next),
+            (
+                SourceContext::Linear(shared),
+                SourceContext::Linear(current),
+                SourceContext::Linear(next),
+            ) if shared.is_empty() && current.is_empty() && next.is_empty()
+        ) {
+            Self::Unselected {
+                image,
+                events,
+                repeated,
+            }
+        } else {
+            Self::Owned {
+                image,
+                events,
+                paths,
+                repeated,
+            }
+        }
+    }
+
     const fn visit(&self, scope: SourceScope, iteration: usize) -> Visit {
         if let Self::Owned {
+            repeated: Some(body),
+            ..
+        }
+        | Self::Unselected {
             repeated: Some(body),
             ..
         } = self
@@ -80,8 +120,26 @@ impl<const E: usize, const D: usize> ActorMap<'_, E, D> {
 
     const fn selection(&self, scope: SourceScope, iteration: usize) -> Option<SourceArm> {
         match self {
-            Self::Logical => None,
-            Self::Owned { paths, .. } => paths.get(self.visit(scope, iteration)).get(scope),
+            Self::Logical | Self::Unselected { .. } => None,
+            Self::Owned {
+                paths, repeated, ..
+            } => {
+                // ReceiveActorSelectionDispatch preserves the complete getter
+                // result while avoiding repeated ActorMap/Visit dispatch.
+                let context = if let Some(body) = repeated
+                    && scope.start as usize >= body.start
+                    && scope.stop as usize <= body.end
+                {
+                    if iteration == 0 {
+                        paths.current
+                    } else {
+                        paths.next
+                    }
+                } else {
+                    paths.shared
+                };
+                context.get(scope)
+            }
         }
     }
 
@@ -92,6 +150,9 @@ impl<const E: usize, const D: usize> ActorMap<'_, E, D> {
         stop: usize,
         iteration: usize,
     ) -> Option<SourceArm> {
+        if matches!(self, Self::Logical | Self::Unselected { .. }) {
+            return None;
+        }
         self.selection(
             SourceScope {
                 start: start as u16,
@@ -103,7 +164,7 @@ impl<const E: usize, const D: usize> ActorMap<'_, E, D> {
     }
 
     const fn decision(&self, reference: u16) -> (SourceScope, [u16; 2]) {
-        let Self::Owned { image, .. } = self else {
+        let (Self::Owned { image, .. } | Self::Unselected { image, .. }) = self else {
             crate::invariant()
         };
         match image.decision(reference as usize - 256) {
@@ -118,7 +179,7 @@ impl<const E: usize, const D: usize> ActorMap<'_, E, D> {
         atom: EffAtom,
         iteration: usize,
     ) -> Result<u8, NeedChoice> {
-        let Self::Owned { events, .. } = self else {
+        let (Self::Owned { events, .. } | Self::Unselected { events, .. }) = self else {
             return Ok(atom.to);
         };
         let mut reference = events[event].receiver.0;
@@ -177,7 +238,7 @@ impl<const E: usize, const D: usize> ActorMap<'_, E, D> {
     ) -> Result<bool, NeedChoice> {
         match self {
             Self::Logical => Ok(facts.contains(atom.from)),
-            Self::Owned { events, .. } => {
+            Self::Owned { events, .. } | Self::Unselected { events, .. } => {
                 let sender = events[event].sender.0;
                 if sender < 256 {
                     Ok(facts.contains(sender as u8))
@@ -437,11 +498,6 @@ impl<const E: usize, const D: usize> Obligation<'_, E, D> {
                     end,
                     marker_floor: index + 1,
                 };
-                let known = if matches!(kind, ScopeKind::Route) {
-                    actors.selected_route(range.start, split, end, 0)
-                } else {
-                    None
-                };
                 let selected = if matches!(kind, ScopeKind::Roll)
                     || matches!(kind, ScopeKind::Route)
                         && range.start <= self.earlier
@@ -454,6 +510,11 @@ impl<const E: usize, const D: usize> Obligation<'_, E, D> {
                 {
                     Some(right)
                 } else {
+                    let known = if matches!(kind, ScopeKind::Route) {
+                        actors.selected_route(range.start, split, end, 0)
+                    } else {
+                        None
+                    };
                     match known {
                         Some(SourceArm::Left) => Some(left),
                         Some(SourceArm::Right) => Some(right),
@@ -539,17 +600,17 @@ impl<const E: usize, const D: usize> Obligation<'_, E, D> {
                     end,
                     marker_floor: index + 1,
                 };
-                let known = if matches!(kind, ScopeKind::Route) {
-                    actors.selected_route(range.start, split, end, iteration)
-                } else {
-                    None
-                };
                 let selected =
                     if matches!(kind, ScopeKind::Roll) || range.start <= target && target < split {
                         Some(left)
                     } else if split <= target && target < end {
                         Some(right)
                     } else {
+                        let known = if matches!(kind, ScopeKind::Route) {
+                            actors.selected_route(range.start, split, end, iteration)
+                        } else {
+                            None
+                        };
                         match known {
                             Some(SourceArm::Left) => Some(left),
                             Some(SourceArm::Right) => Some(right),
@@ -619,12 +680,7 @@ impl<const E: usize, const D: usize> Obligation<'_, E, D> {
         start: usize,
     ) -> Option<usize> {
         let actors = match self.actors {
-            Some(image) => ActorMap::Owned {
-                image,
-                events: image.event_actors(),
-                paths,
-                repeated: self.repeated,
-            },
+            Some(image) => ActorMap::from_paths(image, paths, self.repeated),
             None => ActorMap::Logical,
         };
         let choice = match self.run(&actors, target, start) {
@@ -778,6 +834,71 @@ pub(crate) const fn receive_pair_is_causal<const E: usize, const D: usize>(
     true
 }
 
+/// Record each receiver's exact prior participation for an empty-selection,
+/// fixed-actor arm. FixedActorPrefixes proves this batch traversal equal to
+/// every pointwise `actor_precedes` query. Both children share their input;
+/// only a completed parallel joins their outputs. The caller reuses the
+/// scratch rows for passive flags after consuming each recorded prefix.
+const fn fixed_actor_prefixes<const E: usize, const D: usize>(
+    events: &EffList<E>,
+    actors: &ActorMap<'_, E, D>,
+    scopes: &FlowIndex<E>,
+    mut range: FlowRange,
+    mut facts: CausalRoles,
+    preceded: &mut [bool; E],
+) -> CausalRoles {
+    while range.start < range.end {
+        if let Some((index, kind, split, end)) = scopes.scope_at(&mut range) {
+            let left = fixed_actor_prefixes(
+                events,
+                actors,
+                scopes,
+                FlowRange {
+                    start: range.start,
+                    end: split,
+                    marker_floor: index + 1,
+                },
+                facts,
+                preceded,
+            );
+            facts = if matches!(kind, ScopeKind::Roll) {
+                left
+            } else {
+                let right = fixed_actor_prefixes(
+                    events,
+                    actors,
+                    scopes,
+                    FlowRange {
+                        start: split,
+                        end,
+                        marker_floor: index + 1,
+                    },
+                    facts,
+                    preceded,
+                );
+                if matches!(kind, ScopeKind::Route) {
+                    left.intersect(right)
+                } else {
+                    left.union(right)
+                }
+            };
+            range.start = end;
+        } else {
+            let event = range.start;
+            let actor = match actors.receiver(event, events.atom_at(event), 0) {
+                Ok(actor) => actor,
+                Err(_) => crate::invariant(),
+            };
+            preceded[event] = facts.contains(actor);
+            // With no owner decisions, possible participants are exactly the
+            // checked event's physical sender and receiver.
+            facts = facts.union(scopes.participants_at(event));
+            range.start += 1;
+        }
+    }
+    facts
+}
+
 /// Check source receive order and return its first rejected receive pair.
 /// A new lane cannot distinguish visits of a passive, repeated choice. Its
 /// alternative incoming heads still need a causal handoff between senders.
@@ -842,14 +963,39 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
             let roll = scopes.scopes[scope.roll as usize];
             let body = RollBodyRange::new(roll.start as usize, roll.end as usize);
             let actor_map = match actors {
-                Some(image) => ActorMap::Owned {
-                    image,
-                    events: image.event_actors(),
-                    paths,
-                    repeated: Some(body),
-                },
+                Some(image) => ActorMap::from_paths(image, paths, Some(body)),
                 None => ActorMap::Logical,
             };
+            let fixed = match actors {
+                Some(image) => image.decision_count() == 0,
+                None => true,
+            };
+            if fixed {
+                fixed_actor_prefixes(
+                    events,
+                    &actor_map,
+                    scopes,
+                    FlowRange {
+                        start: scope.start as usize,
+                        end: scope.split as usize,
+                        marker_floor: route + 1,
+                    },
+                    CausalRoles::empty(),
+                    &mut passive,
+                );
+                fixed_actor_prefixes(
+                    events,
+                    &actor_map,
+                    scopes,
+                    FlowRange {
+                        start: scope.split as usize,
+                        end: scope.end as usize,
+                        marker_floor: route + 1,
+                    },
+                    CausalRoles::empty(),
+                    &mut passive,
+                );
+            }
             // A guaranteed earlier local action makes this receive an active
             // continuation. Establish that once per row, before pairing heads.
             // Empty shared/current/next contexts make this a universal fact;
@@ -858,6 +1004,7 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
             let mut event = scope.end as usize;
             while event > scope.start as usize {
                 event -= 1;
+                let preceded = fixed && passive[event];
                 passive[event] = false;
                 let atom = events.atom_at(event);
                 if atom.from == atom.to || !mixed.contains(atom.to) {
@@ -890,10 +1037,14 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
                         }
                     };
                     if matches!(actor_map.sender_known(event, atom, 0, &local), Ok(true))
-                        || matches!(
-                            prior.actor_precedes(&actor_map, range, event, actor, 0),
-                            Ok(true)
-                        )
+                        || if fixed {
+                            preceded
+                        } else {
+                            matches!(
+                                prior.actor_precedes(&actor_map, range, event, actor, 0),
+                                Ok(true)
+                            )
+                        }
                     {
                         continue;
                     }

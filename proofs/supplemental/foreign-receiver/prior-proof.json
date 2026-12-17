@@ -1,0 +1,93 @@
+{
+  "closed_cut": "cuts03",
+  "source_sha256": "baa88f004cc456cd6b7a3442bacf58f71436b4edb29e6d64fa8fad10fd984615",
+  "object_sha256": "6cca2f2cabef98511d1ecd1d4c5b90e1ca5f89aa992a3fc722672f97a7ac7563",
+  "final_public_claims": 17,
+  "chain_public_claims": 132,
+  "new_modules": 16,
+  "base_modules": 84,
+  "compiled_axioms": 0,
+  "source_files_unchanged": true,
+  "modules": [
+    {
+      "module": "SourceRestorationGroups",
+      "source_sha256": "08cafb0274964425a840b86add53ee20452f6811605f79417e656fbbb22ab712",
+      "prior_object_sha256": "f885b932b3f5ddc7a104088653cddcafbcde6509b5ae50e97c8606ea1ce72e69"
+    },
+    {
+      "module": "RetainedRestorationReset",
+      "source_sha256": "5d7f6cec669aaf749548ec91f251fb8234f77aac7e97503089619598cfbd06e5",
+      "prior_object_sha256": "849b0104bdedb791bedfe67e53377a47f2667c872d809214b0bfa15713298dec"
+    },
+    {
+      "module": "RetainedSourceWord",
+      "source_sha256": "345fe558ba8f476ecdfe1ac33e00bd9a368769f5a7368a65fcadcfa29882d682",
+      "prior_object_sha256": "3d61c2edf6b79b845b7edb5be96ee3998116276d46187f7fe3e3f87f243d86c7"
+    },
+    {
+      "module": "RetainedAdmissionWord",
+      "source_sha256": "c8615182ca5568b3ceab72cc65bf99e270f30257a075967d6d385c5518da83db",
+      "prior_object_sha256": "77200fc196c766c9826fd309f2112e13747cf4745e3e5f4d20e0e3f5dffdde17"
+    },
+    {
+      "module": "PairedRestorationProgress",
+      "source_sha256": "02469682dc27febab0a57a80d24dee7093ddd4f639fe7337b65cb7d065585479",
+      "prior_object_sha256": "33504d1473fc0ce635885838ea4fe0e3d0d7ab6bd2e05700c2df955b05ac637e"
+    },
+    {
+      "module": "PartialRetainedGroup",
+      "source_sha256": "c7d9acba62e2453f6f5e3cf62f978902b8ed4d3a9f1d59c4fb28fe9c4139ee73",
+      "prior_object_sha256": "42cc8cae2b68864b5b6da4a89735d10a52fecf8661f10fd0f2718c6922955b31"
+    },
+    {
+      "module": "PendingRestorationLoan",
+      "source_sha256": "26159b5f67cb27cc55268ce04ebe5812e0e91b78b168b7476c6c7da4f5dceaeb",
+      "prior_object_sha256": "4dd88ddb155c6c31df6d3debda395eee16a8d5a88cad7fd63ce2bda1ac5b5a0b"
+    },
+    {
+      "module": "RetainedCallHistory",
+      "source_sha256": "8605b10f5ee26553ea7f9ef4405c0dd015d8a09fc25cbdb6904d5bc5311dd980",
+      "prior_object_sha256": "f02a252b309ce2a6a8c41ef98d0c524096ccc813b913ce219ccb994083d0993b"
+    },
+    {
+      "module": "RestorationCycleWords",
+      "source_sha256": "8884fa08627b20b81597e542a6a0d533c06846d1c0a68ce7f4ec3d7eecb7f491",
+      "prior_object_sha256": "4d10b772bd8b7fb41f158f3f8d392947208595672b823eb4a622ae4958b09f94"
+    },
+    {
+      "module": "RetainedHandoffCounts",
+      "source_sha256": "7f61d1e5c9efe9e03185f8c95d7c6d968bec1237de80efaeec4b8f5462038ca9",
+      "prior_object_sha256": "55a1567b98d77bfb519538f52bec40533bd8e1652e6fa085198c1ef058f90ae6"
+    },
+    {
+      "module": "NestedSourceRestoration",
+      "source_sha256": "cf9c9f89e38e25371fba6552b1623007b15ff93dbcbfcc1175fe10aba916470c",
+      "prior_object_sha256": "6c48868fcfb2e0938e1e2cf5507a6c72c7911639475b5301124588314c9ed67f"
+    },
+    {
+      "module": "RawRestorationCatalogue",
+      "source_sha256": "04ebf5e982224d010c73289b69a93baa7a8be6a5c0c196fae45dab86a2ac61c4",
+      "prior_object_sha256": "885c638a60c2d017ca8d6c696e4d8f8fa3687491bc94c5fd57ffa50fa777affb"
+    },
+    {
+      "module": "TransferCustodyBalance",
+      "source_sha256": "405c1eb1fd7ef5d7f50b8ac456fca9bcd39dac0f5b81ac802ee372daef17d1db",
+      "prior_object_sha256": "2b5de9d660116c304219a1fed01405b2a2d7ac2f584aa512bb3950afc416f961"
+    },
+    {
+      "module": "CataloguedPhysicalCalls",
+      "source_sha256": "7908810f7b7a10c7af86d014ed9519717ce88e27e86fba48f0e16c8c2002e001",
+      "prior_object_sha256": "ac123c624be9c499fec1d22dfdcdbe12378ad2fc6ff8c43d34369b12fb4f61da"
+    },
+    {
+      "module": "RestorationResumption",
+      "source_sha256": "f26bd7cf2693e8125610418c80592b70aa07e530c323ad1c6e16c641e2951d4b",
+      "prior_object_sha256": "7eca365a4b12f541d9ec8e505651baad437c1423e33189e84e9ad3521f3fb168"
+    },
+    {
+      "module": "RestorationTransportCuts",
+      "source_sha256": "baa88f004cc456cd6b7a3442bacf58f71436b4edb29e6d64fa8fad10fd984615",
+      "prior_object_sha256": "6cca2f2cabef98511d1ecd1d4c5b90e1ca5f89aa992a3fc722672f97a7ac7563"
+    }
+  ]
+}

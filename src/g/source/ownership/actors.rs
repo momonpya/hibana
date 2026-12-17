@@ -17,6 +17,10 @@ mod knowledge;
 #[path = "actors/reentry.rs"]
 mod reentry;
 
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "actors/identity_join_tests.rs"]
+mod identity_join_tests;
+
 #[cfg(kani)]
 #[path = "actors/kani.rs"]
 mod kani;
@@ -524,4 +528,16 @@ pub const fn compile_actor_image_into<const S: usize, const E: usize, const D: u
         return Err(error);
     }
     image.emit_validated(source, scratch)
+}
+
+// cfg(hibana_profile)-only diagnostic. Append to g/source/ownership/actors.rs.
+#[cfg(hibana_profile)]
+impl<const E: usize, const D: usize> ActorImage<E, D> {
+    pub(crate) fn reentry_inspection<const S: usize>(
+        &self,
+        source: &Source<'_>,
+        facts: &Scratch<S, E>,
+    ) -> Option<crate::g::profiling::ReentryInspection> {
+        reentry::inspect(source, self, facts)
+    }
 }

@@ -22,6 +22,12 @@ const ACTOR_ROOTS: [u8; ACTOR_COUNT] = {
     roots
 };
 
+#[path = "reentry/foreign_receiver.rs"]
+mod foreign_receiver;
+
+#[path = "reentry/nullable.rs"]
+mod nullable;
+
 #[cfg(kani)]
 #[path = "reentry/kani.rs"]
 mod kani;
@@ -34,6 +40,26 @@ mod tests;
 #[path = "reentry/entry_owners_tests.rs"]
 mod entry_owners_tests;
 
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "reentry/origin_bounds_tests.rs"]
+mod origin_bounds_tests;
+
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "reentry/permanent_guard_tests.rs"]
+mod permanent_guard_tests;
+
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "reentry/key_partition_tests.rs"]
+mod key_partition_tests;
+
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "reentry/before_ancestor_tests.rs"]
+mod before_ancestor_tests;
+
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "reentry/receiver_start_tests.rs"]
+mod receiver_start_tests;
+
 #[cfg(hibana_profile)]
 pub(super) const fn conflict<const S: usize, const E: usize, const D: usize>(
     source: &Source<'_>,
@@ -45,12 +71,13 @@ pub(super) const fn conflict<const S: usize, const E: usize, const D: usize>(
     ))
 }
 
-// A separate constant checks the rolls whose first source event belongs to
-// its interval. All obligations use the same ownership and source indexes.
-macro_rules! reentry_intervals {
+// The same sixteen obligations partition original full-key symbol indices.
+// Every roll keeps its source order and exact semantic callbacks. Diagnostics
+// still traverse every symbol in the original order through conflict_in.
+macro_rules! reentry_partitions {
     ($($part:ident => $index:literal),+ $(,)?) => {
-        $(const $part: bool = Self::reentry_interval($index, Self::REENTRY_INTERVALS);)+
-        const REENTRY_INTERVALS: usize = [$($index),+].len();
+        $(const $part: bool = Self::reentry_key_partition($index, Self::REENTRY_PARTITIONS);)+
+        const REENTRY_PARTITIONS: usize = [$($index),+].len();
 
         pub(in crate::g::source) const REENTRY_KNOWLEDGE: bool =
             true $(&& Self::$part)+;
@@ -70,6 +97,14 @@ impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
         ),
     };
 
+    const fn reentry_key_partition(index: usize, count: usize) -> bool {
+        match &Self::REENTRY_CHECKER {
+            Some(checker) => checker.conflict_by_key(index, count).is_none(),
+            None => true,
+        }
+    }
+
+    #[cfg(hibana_profile)]
     const fn reentry_interval(index: usize, count: usize) -> bool {
         match &Self::REENTRY_CHECKER {
             Some(checker) => {
@@ -82,7 +117,7 @@ impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
         }
     }
 
-    reentry_intervals!(
+    reentry_partitions!(
         REENTRY_0 => 0, REENTRY_1 => 1, REENTRY_2 => 2, REENTRY_3 => 3,
         REENTRY_4 => 4, REENTRY_5 => 5, REENTRY_6 => 6, REENTRY_7 => 7,
         REENTRY_8 => 8, REENTRY_9 => 9, REENTRY_10 => 10, REENTRY_11 => 11,
@@ -99,10 +134,20 @@ struct Checker<'a, const E: usize> {
     // Nearest route and nearest forward-order exclusion, respectively.
     event_scopes: [(u16, u16); E],
     scopes: [(Scope, u16, u16); E],
+    // True exactly for original rows outside every positive or nullable Roll.
+    // NonrepeatingIndex proves this source-walk column equals the old query.
+    nonrepeating: [bool; E],
+    // Nearest nullable Roll interval; zero stop means no nullable ancestor.
+    // NullableIntervalIndex proves exact root and bounded Body-local queries.
+    nullable_context: [(u16, u16); E],
     // Source-order Endpoint transfers only. Branch presence and actor binding
     // are still checked at each candidate; this index never selects a path.
     next_transfer: [u16; E],
     first_transfer: u16,
+    // Stable source-order candidates for an exact concrete receiver. Any
+    // conditional actor image retains the original dense candidate walk.
+    first_receiver: [u16; ACTOR_COUNT],
+    next_receiver: [u16; E],
     transfer_events: [u16; E],
     transfer_offsets: [usize; ACTOR_COUNT + 1],
     // Source ordinals sorted within each role's range. Candidates still
@@ -110,6 +155,10 @@ struct Checker<'a, const E: usize> {
     use_events: [[u16; 3]; E],
     use_offsets: [usize; ACTOR_COUNT + 1],
     actor_bound: usize,
+    // Ascending physical event operands when all references are concrete.
+    // Any conditional reference retains the original dense comparison.
+    actor_domain: [u8; ACTOR_COUNT],
+    constant_actor_count: Option<u16>,
 }
 
 struct Body<'a> {
@@ -130,12 +179,48 @@ struct EntryOwner {
 // This does not add ownership facts or retain any protocol state.
 struct EntryOwners {
     roles: [Option<EntryOwner>; ACTOR_COUNT],
+    // Full-key use membership is separate from owner facts. It is valid only
+    // for this exact original interval and includes every raw source arm.
+    use_interval: Option<(usize, usize)>,
+    uses: [BodyRoleUse; ACTOR_COUNT],
+}
+
+#[derive(Clone, Copy)]
+enum BodyRoleUse {
+    Absent,
+    Unique(u16),
+    Multiple,
 }
 
 impl EntryOwners {
     const EMPTY: Self = Self {
         roles: [None; ACTOR_COUNT],
+        use_interval: None,
+        uses: [BodyRoleUse::Absent; ACTOR_COUNT],
     };
+
+    const fn insert_use(&mut self, key: EndpointKey) {
+        let slot = &mut self.uses[key.role as usize];
+        *slot = match *slot {
+            BodyRoleUse::Absent => BodyRoleUse::Unique(key.component),
+            BodyRoleUse::Unique(component) if component == key.component => {
+                BodyRoleUse::Unique(component)
+            }
+            _ => BodyRoleUse::Multiple,
+        };
+    }
+
+    const fn body_use(&self, key: EndpointKey, interval: (usize, usize)) -> Option<bool> {
+        match self.use_interval {
+            Some((begin, end)) if begin == interval.0 && end == interval.1 => (),
+            _ => return None,
+        }
+        match self.uses[key.role as usize] {
+            BodyRoleUse::Absent => Some(false),
+            BodyRoleUse::Unique(component) => Some(component == key.component),
+            BodyRoleUse::Multiple => None,
+        }
+    }
 
     const fn insert(&mut self, key: EndpointKey, actor: u8) {
         self.roles[key.role as usize] = Some(EntryOwner {
@@ -196,8 +281,20 @@ impl<const E: usize> Checker<'_, E> {
         Self::new(source, (events, decisions), (query, messages))
     }
 
+    #[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
     const fn conflict_in(&self, interval: (usize, usize)) -> Option<(usize, EndpointKey)> {
-        self.nested(self.root, 0, &mut [None; E], interval)
+        self.nested(self.root, 0, &mut [None; E], interval, (0, 1))
+    }
+
+    const fn conflict_by_key(&self, index: usize, count: usize) -> Option<(usize, EndpointKey)> {
+        assert!(count != 0 && index < count);
+        self.nested(
+            self.root,
+            0,
+            &mut [None; E],
+            (0, self.root.event_count()),
+            (index, count),
+        )
     }
 
     const fn new<'a>(
@@ -222,13 +319,19 @@ impl<const E: usize> Checker<'_, E> {
                 0,
                 0,
             ); E],
+            nonrepeating: [false; E],
+            nullable_context: [(0, 0); E],
             next_transfer: [u16::MAX; E],
             first_transfer: u16::MAX,
+            first_receiver: [u16::MAX; ACTOR_COUNT],
+            next_receiver: [u16::MAX; E],
             transfer_events: [0; E],
             transfer_offsets: [0; ACTOR_COUNT + 1],
             use_events: [[0; 3]; E],
             use_offsets: [0; ACTOR_COUNT + 1],
             actor_bound: 1,
+            actor_domain: [0; ACTOR_COUNT],
+            constant_actor_count: None,
         };
         let mut choice = 0;
         while choice < decisions.len() {
@@ -237,22 +340,75 @@ impl<const E: usize> Checker<'_, E> {
             checker.include_actor_bound(row.right);
             choice += 1;
         }
-        checker.index_scopes(source, 0, (0, 0));
+        checker.index_scopes(source, 0, (0, 0), true, (0, 0));
+        let mut used_actors = [false; ACTOR_COUNT];
+        let mut all_concrete = true;
         let mut event = events.len();
         while event > 0 {
             event -= 1;
-            checker.include_actor_bound(events[event].sender);
-            checker.include_actor_bound(events[event].receiver);
+            let pair = events[event];
+            checker.include_actor_bound(pair.sender);
+            checker.include_actor_bound(pair.receiver);
+            if pair.sender.0 < 256 && pair.receiver.0 < 256 {
+                used_actors[pair.sender.0 as usize] = true;
+                used_actors[pair.receiver.0 as usize] = true;
+                let receiver = pair.receiver.0 as usize;
+                checker.next_receiver[event] = checker.first_receiver[receiver];
+                checker.first_receiver[receiver] = event as u16;
+            } else {
+                all_concrete = false;
+            }
             checker.next_transfer[event] = checker.first_transfer;
             if let Payload::Endpoint(key) = checker.message_at(event).payload {
                 checker.first_transfer = event as u16;
                 checker.transfer_offsets[key.role as usize] += 1;
             }
         }
+        if all_concrete {
+            let mut count = 0;
+            let mut actor = 0;
+            while actor < checker.actor_bound {
+                if used_actors[actor] {
+                    checker.actor_domain[count] = actor as u8;
+                    count += 1;
+                }
+                actor += 1;
+            }
+            checker.constant_actor_count = Some(count as u16);
+        }
         if checker.first_transfer != u16::MAX {
             checker.index_uses();
         }
         checker
+    }
+
+    // ReceiverIndex proves this reverse-built chain is exactly the original
+    // ascending receiver filter, including each bounded source window.
+    const fn first_receiver_candidate(&self, receiver: u8, begin: usize) -> usize {
+        if self.constant_actor_count.is_none() {
+            return begin;
+        }
+        let mut event = self.first_receiver[receiver as usize] as usize;
+        // ReceiverStart: the complete ascending chain cannot have a different
+        // first eligible row when the real begin row itself is a match.
+        if event < begin
+            && begin < self.events.len()
+            && self.events[begin].receiver.0 == receiver as u16
+        {
+            return begin;
+        }
+        while event < begin {
+            event = self.next_receiver[event] as usize;
+        }
+        event
+    }
+
+    const fn next_receiver_candidate(&self, event: usize) -> usize {
+        if self.constant_actor_count.is_none() {
+            event + 1
+        } else {
+            self.next_receiver[event] as usize
+        }
     }
 
     const fn use_roles(message: Message) -> [Option<u8>; 3] {
@@ -343,6 +499,17 @@ impl<const E: usize> Checker<'_, E> {
         false
     }
 
+    // BodyUseSummary proves exact membership, including absent roles and
+    // component collisions. Uninitialized or mismatched scratch and multiple
+    // components retain the original query without granting any owner fact.
+    const fn uses_in_body(&self, body: &Body<'_>, key: EndpointKey) -> bool {
+        let interval = (body.start, body.start + body.source.event_count());
+        match body.entry_owners.body_use(key, interval) {
+            Some(used) => used,
+            None => self.uses_in(key, interval),
+        }
+    }
+
     const fn uses_before_return(
         &self,
         key: EndpointKey,
@@ -404,14 +571,24 @@ impl<const E: usize> Checker<'_, E> {
         source: &Source<'_>,
         start: usize,
         (route, exclusion): (u16, u16),
+        nonrepeating: bool,
+        nullable: (u16, u16),
     ) {
         match source {
             Source::Send(_) => {
                 self.event_scopes[start] = (route, exclusion);
+                self.nonrepeating[start] = nonrepeating;
+                self.nullable_context[start] = nullable;
             }
             Source::Seq(left, right, _) => {
-                self.index_scopes(left, start, (route, exclusion));
-                self.index_scopes(right, start + left.event_count(), (route, exclusion));
+                self.index_scopes(left, start, (route, exclusion), nonrepeating, nullable);
+                self.index_scopes(
+                    right,
+                    start + left.event_count(),
+                    (route, exclusion),
+                    nonrepeating,
+                    nullable,
+                );
             }
             Source::Par(left, right, _) | Source::Route { left, right, .. } => {
                 let split = start + left.event_count();
@@ -426,10 +603,17 @@ impl<const E: usize> Checker<'_, E> {
                 } else {
                     route
                 };
-                self.index_scopes(left, start, (route, split as u16));
-                self.index_scopes(right, split, (route, exclusion));
+                self.index_scopes(left, start, (route, split as u16), nonrepeating, nullable);
+                self.index_scopes(right, split, (route, exclusion), nonrepeating, nullable);
             }
-            Source::Roll(body, _) => self.index_scopes(body, start, (route, exclusion)),
+            Source::Roll(body, _) => {
+                let nullable = if source.roll_allows_empty() {
+                    (start as u16, (start + body.event_count()) as u16)
+                } else {
+                    nullable
+                };
+                self.index_scopes(body, start, (route, exclusion), false, nullable);
+            }
         }
     }
 
@@ -439,8 +623,13 @@ impl<const E: usize> Checker<'_, E> {
         }
         let mut split = self.event_scopes[first].1;
         while split != 0 {
+            // Every forward-exclusion parent has a strictly larger split.
+            // BeforeAncestor derives this from the original source walk.
+            if second < split as usize {
+                return true;
+            }
             let (scope, _, parent) = self.scopes[split as usize];
-            if split as usize <= second && second < scope.stop as usize {
+            if second < scope.stop as usize {
                 return false;
             }
             split = parent;
@@ -455,32 +644,29 @@ impl<const E: usize> Checker<'_, E> {
         }
     }
 
-    // A selected ancestor rules out its other arm through that arm's end.
-    // Retain the end so a transfer walk can skip all of its candidates.
+    // An outer unknown or exclusion masks every inner answer. Inspect the
+    // same finite indexed parent chain outside first and stop at that mask.
+    // OuterObstacle proves equality of the full Result, Scope and end bound.
     const fn excluded_until(
         &self,
-        mut route: u16,
+        route: u16,
         event: usize,
         path: &Context<'_>,
     ) -> Result<Option<usize>, Scope> {
-        let mut obstacle = Ok(None);
-        while route != 0 {
-            let (scope, parent, _) = self.scopes[route as usize];
-            // An enclosing route takes precedence over anything in its arm,
-            // including an inner exclusion when the outer choice is unknown.
-            match path.get(scope) {
-                None => obstacle = Err(scope),
-                Some(Arm::Left) if event >= scope.split as usize => {
-                    obstacle = Ok(Some(scope.stop as usize));
-                }
-                Some(Arm::Right) if event < scope.split as usize => {
-                    obstacle = Ok(Some(scope.split as usize));
-                }
-                Some(_) => (),
-            }
-            route = parent;
+        if route == 0 {
+            return Ok(None);
         }
-        obstacle
+        let (scope, parent, _) = self.scopes[route as usize];
+        match self.excluded_until(parent, event, path) {
+            Ok(None) => (),
+            obstacle => return obstacle,
+        }
+        match path.get(scope) {
+            None => Err(scope),
+            Some(Arm::Left) if event >= scope.split as usize => Ok(Some(scope.stop as usize)),
+            Some(Arm::Right) if event < scope.split as usize => Ok(Some(scope.split as usize)),
+            Some(_) => Ok(None),
+        }
     }
 
     #[cfg(any(kani, all(test, hibana_repo_tests)))]
@@ -572,6 +758,17 @@ impl<const E: usize> Checker<'_, E> {
         ancestors: &Context<'_>,
     ) -> EntryOwners {
         let mut owners = EntryOwners::EMPTY;
+        let mut event = interval.0;
+        while event < interval.1 {
+            let message = self.message_at(event);
+            owners.insert_use(message.from);
+            owners.insert_use(message.to);
+            if let Payload::Endpoint(key) = message.payload {
+                owners.insert_use(key);
+            }
+            event += 1;
+        }
+        owners.use_interval = Some(interval);
         let mut index = 0;
         while index < self.query.symbols.len() {
             let Some(symbol) = self.query.symbols[index] else {
@@ -1120,7 +1317,7 @@ impl<const E: usize> Checker<'_, E> {
             }
             if let Payload::Endpoint(key) = self.message_at(guard).payload
                 && !key.same(body.key)
-                && self.uses_in(key, (body.start, floor))
+                && self.uses_in_body(body, key)
             {
                 let result = self.guard_covers_departure(
                     (body, key),
@@ -1237,7 +1434,294 @@ impl<const E: usize> Checker<'_, E> {
         Ok(found)
     }
 
+    // A latest raw full-key prefix transfer which is known present stays
+    // latest on every completion of this path. Do not resolve an unknown
+    // prefix or borrow a different component's entry owner.
+    const fn known_prefix_owner(
+        &self,
+        key: EndpointKey,
+        cut: usize,
+        actor: u8,
+        path: &Context<'_>,
+    ) -> bool {
+        let role = key.role as usize;
+        let first = self.transfer_offsets[role];
+        let mut candidate = self.first_role_transfer(role, cut);
+        while candidate > first {
+            candidate -= 1;
+            let event = self.transfer_events[candidate] as usize;
+            if matches!(self.message_at(event).payload,
+                Payload::Endpoint(payload) if payload.same(key))
+            {
+                return self.events[event].receiver.0 == actor as u16
+                    && matches!(self.present_at(event, path), Ok(true));
+            }
+        }
+        false
+    }
+
+    // Scan every source arm, including currently unselected arms. A possible
+    // return is enough to refuse this positive certificate. The exact checker
+    // still handles temporary guards and conditional actor images.
+    const fn possible_guard_return(&self, key: EndpointKey, after: usize, actor: u8) -> bool {
+        let role = key.role as usize;
+        let mut candidate = self.first_role_transfer(role, after + 1);
+        let stop = self.transfer_offsets[role + 1];
+        while candidate < stop {
+            let event = self.transfer_events[candidate] as usize;
+            candidate += 1;
+            let receiver = self.events[event].receiver.0;
+            if (receiver == actor as u16 || receiver >= ACTOR_COUNT as u16)
+                && matches!(self.message_at(event).payload,
+                    Payload::Endpoint(payload) if payload.same(key))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Either the guard's receive already reaches the resource owner, or one
+    // known-present transfer relays from an initial guard actor to that owner.
+    // Both source-order edges are required: preorder cannot cross a par arm.
+    // The existing causal scan retains these initial witnesses, regardless of
+    // extra selected rows. Unknown presence and longer paths keep the fallback.
+    const fn known_guard_relay(
+        &self,
+        guard: usize,
+        departure: usize,
+        owner: u8,
+        path: &Context<'_>,
+    ) -> bool {
+        let initial = self.events[guard];
+        if initial.receiver.0 == owner as u16 {
+            return true;
+        }
+        let mut relay = self.next_transfer[guard] as usize;
+        while relay < departure {
+            let pair = self.events[relay];
+            if (pair.sender.0 == initial.sender.0 || pair.sender.0 == initial.receiver.0)
+                && pair.receiver.0 == owner as u16
+                && self.before(guard, relay)
+                && self.before(relay, departure)
+                && matches!(self.present_at(relay, path), Ok(true))
+            {
+                return true;
+            }
+            relay = self.next_transfer[relay] as usize;
+        }
+        false
+    }
+
+    // This is a narrow permanent branch of guard_covers_departure. A selected
+    // direct or single-relay guard supplies the existing causal edge, and the
+    // complete raw transfer table rules out every possible guard restoration.
+    const fn permanent_causal_guard(
+        &self,
+        body: &Body<'_>,
+        owner: u8,
+        actor: u8,
+        departure: usize,
+        path: &Context<'_>,
+    ) -> bool {
+        let end = body.start + body.source.event_count();
+        let mut guard = self.transfers_from(end);
+        while guard < departure {
+            let pair = self.events[guard];
+            if pair.sender.0 == actor as u16
+                && pair.receiver.0 < ACTOR_COUNT as u16
+                && pair.receiver.0 != actor as u16
+                && let Payload::Endpoint(key) = self.message_at(guard).payload
+                && !key.same(body.key)
+                && self.uses_in_body(body, key)
+                && self.before(guard, departure)
+                && matches!(self.present_at(guard, path), Ok(true))
+                && self.known_prefix_owner(key, body.start, actor, path)
+                && !self.possible_guard_return(key, guard, actor)
+                && self.known_guard_relay(guard, departure, owner, path)
+            {
+                return true;
+            }
+            guard = self.next_transfer[guard] as usize;
+        }
+        false
+    }
+
+    // Quantify over all possible source departures, not just a chosen arm.
+    // At least one known-present departure is required, matching the exact
+    // guard search's `found` condition. Positive ancestor presence, fixed
+    // prefix ownership and raw no-return were proved before this Rust edit.
+    const fn structural_guarded_departures(
+        &self,
+        body: &Body<'_>,
+        owner: u8,
+        actor: u8,
+        path: &Context<'_>,
+    ) -> bool {
+        if actor == owner || self.constant_actor_count.is_none() {
+            return false;
+        }
+        let mut found = false;
+        let role = body.key.role as usize;
+        let end = body.start + body.source.event_count();
+        let mut candidate = self.first_role_transfer(role, end);
+        let stop = self.transfer_offsets[role + 1];
+        while candidate < stop {
+            let event = self.transfer_events[candidate] as usize;
+            candidate += 1;
+            let pair = self.events[event];
+            if pair.sender.0 == owner as u16
+                && pair.receiver.0 != owner as u16
+                && matches!(self.message_at(event).payload,
+                    Payload::Endpoint(key) if key.same(body.key))
+            {
+                if !self.permanent_causal_guard(body, owner, actor, event, path) {
+                    return false;
+                }
+                found = found || matches!(self.present_at(event, path), Ok(true));
+            }
+        }
+        found
+    }
+
+    // A positive check uses the actual owner, prior receives and the proved
+    // structural permanent-guard certificate above. Unknown routes retain
+    // only receive credit common to both arms. All guard lookups use the same
+    // immutable partial path; their scratch bits only memoize that predicate.
+    // Every nonpositive result keeps the original exact graph/guard search.
+    const fn common_permission_prefix(
+        &self,
+        (source, start): (&Source<'_>, usize),
+        (body, owner): (&Body<'_>, u8),
+        (incoming, guards): (&mut [u64; ACTOR_WORDS], &mut [u64; ACTOR_WORDS]),
+        path: &Context<'_>,
+    ) -> bool {
+        match source {
+            Source::Send(_) => {
+                let sender = match self.side(start, 0, path) {
+                    Ok(actor) => actor,
+                    Err(_) => return false,
+                };
+                if sender != owner
+                    && incoming[sender as usize / 64] & (1 << (sender % 64)) == 0
+                    && guards[sender as usize / 64] & (1 << (sender % 64)) == 0
+                {
+                    if !self.structural_guarded_departures(body, owner, sender, path) {
+                        return false;
+                    }
+                    guards[sender as usize / 64] |= 1 << (sender % 64);
+                }
+                let receiver = match self.side(start, 1, path) {
+                    Ok(actor) => actor,
+                    Err(_) => return false,
+                };
+                incoming[receiver as usize / 64] |= 1 << (receiver % 64);
+                true
+            }
+            Source::Seq(left, right, _) => {
+                if !self.common_permission_prefix(
+                    (left, start),
+                    (body, owner),
+                    (incoming, guards),
+                    path,
+                ) {
+                    return false;
+                }
+                self.common_permission_prefix(
+                    (right, start + left.event_count()),
+                    (body, owner),
+                    (incoming, guards),
+                    path,
+                )
+            }
+            Source::Par(left, right, _) => {
+                let mut left_after = *incoming;
+                if !self.common_permission_prefix(
+                    (left, start),
+                    (body, owner),
+                    (&mut left_after, guards),
+                    path,
+                ) || !self.common_permission_prefix(
+                    (right, start + left.event_count()),
+                    (body, owner),
+                    (incoming, guards),
+                    path,
+                ) {
+                    return false;
+                }
+                let mut word = 0;
+                while word < ACTOR_WORDS {
+                    incoming[word] |= left_after[word];
+                    word += 1;
+                }
+                true
+            }
+            Source::Route { left, right, .. } => {
+                let split = start + left.event_count();
+                let scope = Scope {
+                    start: start as u16,
+                    split: split as u16,
+                    stop: (split + right.event_count()) as u16,
+                };
+                match path.get(scope) {
+                    Some(Arm::Left) => self.common_permission_prefix(
+                        (left, start),
+                        (body, owner),
+                        (incoming, guards),
+                        path,
+                    ),
+                    Some(Arm::Right) => self.common_permission_prefix(
+                        (right, split),
+                        (body, owner),
+                        (incoming, guards),
+                        path,
+                    ),
+                    None => {
+                        let mut left_after = *incoming;
+                        if !self.common_permission_prefix(
+                            (left, start),
+                            (body, owner),
+                            (&mut left_after, guards),
+                            path,
+                        ) || !self.common_permission_prefix(
+                            (right, split),
+                            (body, owner),
+                            (incoming, guards),
+                            path,
+                        ) {
+                            return false;
+                        }
+                        let mut word = 0;
+                        while word < ACTOR_WORDS {
+                            incoming[word] &= left_after[word];
+                            word += 1;
+                        }
+                        true
+                    }
+                }
+            }
+            Source::Roll(inner, _) => self.common_permission_prefix(
+                (inner, start),
+                (body, owner),
+                (incoming, guards),
+                path,
+            ),
+        }
+    }
+
     const fn origins(&self, body: &Body<'_>, owner: u8, path: &Context<'_>) -> Result<bool, Scope> {
+        if self.constant_actor_count.is_some()
+            && self.common_permission_prefix(
+                (body.source, body.start),
+                (body, owner),
+                (&mut [0; ACTOR_WORDS], &mut [0; ACTOR_WORDS]),
+                path,
+            )
+        {
+            return Ok(true);
+        }
+        // A nonpositive common-credit attempt grants or rejects nothing.
+        // Start the original exact graph and guarded permission calculation.
         let mut needed = [0u8; E];
         let mut actors = [0u16; E];
         let mut parents = ACTOR_ROOTS;
@@ -1304,6 +1788,35 @@ impl<const E: usize> Checker<'_, E> {
         connected[root as usize] = marked;
     }
 
+    // The identical event effect for the recursive and contiguous traversals.
+    // Keep sender/receiver resolution before every scratch mutation so a Scope
+    // returns the same complete state as the original recursive Send branch.
+    const fn origins_graph_event(
+        &self,
+        event: usize,
+        key: EndpointKey,
+        (parents, connected): (&mut [u8; ACTOR_COUNT], &mut [bool; ACTOR_COUNT]),
+        (needed, actors): (&mut [u8; E], &mut [u16; E]),
+        path: &Context<'_>,
+    ) -> Result<(), Scope> {
+        let sender = match self.side(event, 0, path) {
+            Ok(actor) => actor,
+            Err(scope) => return Err(scope),
+        };
+        let receiver = match self.side(event, 1, path) {
+            Ok(actor) => actor,
+            Err(scope) => return Err(scope),
+        };
+        let message = self.message_at(event);
+        let seed = message.from.same(key)
+            || message.to.same(key)
+            || matches!(message.payload, Payload::Endpoint(payload) if payload.same(key));
+        actors[event] = (sender as u16) << 8 | receiver as u16;
+        needed[event] = 1;
+        Self::join_component((parents, connected), (sender, receiver), seed);
+        Ok(())
+    }
+
     /// Merge an unresolved choice only when both arms yield the same partition
     /// and seeded components. Actor bindings are resolved under their actual
     /// arm; unequal states request the existing path split rather than joining
@@ -1318,21 +1831,26 @@ impl<const E: usize> Checker<'_, E> {
     ) -> Result<(), Scope> {
         match source {
             Source::Send(_) => {
-                let sender = match self.side(start, 0, path) {
-                    Ok(actor) => actor,
-                    Err(scope) => return Err(scope),
-                };
-                let receiver = match self.side(start, 1, path) {
-                    Ok(actor) => actor,
-                    Err(scope) => return Err(scope),
-                };
-                let message = self.message_at(start);
-                let seed = message.from.same(key)
-                    || message.to.same(key)
-                    || matches!(message.payload, Payload::Endpoint(payload) if payload.same(key));
-                actors[start] = (sender as u16) << 8 | receiver as u16;
-                needed[start] = 1;
-                Self::join_component((parents, connected), (sender, receiver), seed);
+                self.origins_graph_event(start, key, (parents, connected), (needed, actors), path)
+            }
+            Source::Seq(..) | Source::Roll(..) if source.is_sequential() => {
+                // SequentialOrigins preserves the complete callback state and
+                // first Scope over exactly the original ascending leaf offsets.
+                let mut event = start;
+                let end = start + source.event_count();
+                while event < end {
+                    match self.origins_graph_event(
+                        event,
+                        key,
+                        (parents, connected),
+                        (needed, actors),
+                        path,
+                    ) {
+                        Ok(()) => (),
+                        Err(scope) => return Err(scope),
+                    }
+                    event += 1;
+                }
                 Ok(())
             }
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
@@ -1405,10 +1923,31 @@ impl<const E: usize> Checker<'_, E> {
                             Ok(()) => (),
                             Err(scope) => return Err(scope),
                         }
+                        let count = match self.constant_actor_count {
+                            Some(count) => count as usize,
+                            None => self.actor_bound,
+                        };
                         let mut actor = 0;
-                        while actor < self.actor_bound {
-                            let a = Self::component_root(&mut left_parents, actor as u8);
-                            let b = Self::component_root(parents, actor as u8);
+                        while actor < count {
+                            let actor_id = match self.constant_actor_count {
+                                Some(_) => self.actor_domain[actor],
+                                None => actor as u8,
+                            };
+                            // Outside the complete event-actor domain, roots
+                            // stay self-rooted and unseeded under every union
+                            // and compression. Their comparisons are inert.
+                            // At a self-root both find/compress loops are exact
+                            // no-ops, including every other parent-array entry.
+                            let (a, b) = if left_parents[actor_id as usize] == actor_id
+                                && parents[actor_id as usize] == actor_id
+                            {
+                                (actor_id, actor_id)
+                            } else {
+                                (
+                                    Self::component_root(&mut left_parents, actor_id),
+                                    Self::component_root(parents, actor_id),
+                                )
+                            };
                             if a != b || left_connected[a as usize] != connected[b as usize] {
                                 return Err(scope);
                             }
@@ -1472,6 +2011,14 @@ impl<const E: usize> Checker<'_, E> {
             {
                 match self.guarded_departures(body, owner, actor, path) {
                     Ok(true) => guards[actor as usize / 64] |= 1 << (actor % 64),
+                    Ok(false) => {
+                        // This certificate protects this exact foreign wire
+                        // origin only. It never grants actor-wide permission.
+                        match self.custody_guarded_origin(body, owner, event, path) {
+                            Ok(true) => (),
+                            other => return other,
+                        }
+                    }
                     other => return other,
                 }
             }
@@ -1696,6 +2243,17 @@ impl<const E: usize> Checker<'_, E> {
         path: &Context<'_>,
     ) -> Result<(), Scope> {
         let pair = self.events[event];
+        // A conditional owner outside the demand cannot seed this event in
+        // any completion of the current path. Do not split that unrelated
+        // choice and rerun the complete dependency closure. Concrete pairs
+        // keep the direct bitset path below.
+        if needed[event] == 0
+            && (pair.sender.0 >= 256 || pair.receiver.0 >= 256)
+            && !self.may_use_actor(pair.sender, incoming, path)
+            && !self.may_use_actor(pair.receiver, incoming, path)
+        {
+            return Ok(());
+        }
         let sender = if (pair.sender.0 as usize) < ACTOR_COUNT {
             pair.sender.0 as usize
         } else {
@@ -2011,6 +2569,7 @@ impl<const E: usize> Checker<'_, E> {
         start: usize,
         selections: &mut [Option<Arm>; E],
         interval: (usize, usize),
+        key_band: (usize, usize),
     ) -> Option<(usize, EndpointKey)> {
         if start >= interval.1 || start + source.event_count() <= interval.0 {
             return None;
@@ -2018,18 +2577,24 @@ impl<const E: usize> Checker<'_, E> {
         match source {
             Source::Send(_) => None,
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
-                match self.nested(left, start, selections, interval) {
-                    None => self.nested(right, start + left.event_count(), selections, interval),
+                match self.nested(left, start, selections, interval, key_band) {
+                    None => self.nested(
+                        right,
+                        start + left.event_count(),
+                        selections,
+                        interval,
+                        key_band,
+                    ),
                     conflict => conflict,
                 }
             }
             Source::Route { left, right, .. } => {
                 let split = start + left.event_count();
                 selections[split] = Some(Arm::Left);
-                let mut conflict = self.nested(left, start, selections, interval);
+                let mut conflict = self.nested(left, start, selections, interval, key_band);
                 if conflict.is_none() {
                     selections[split] = Some(Arm::Right);
-                    conflict = self.nested(right, split, selections, interval);
+                    conflict = self.nested(right, split, selections, interval, key_band);
                 }
                 selections[split] = None;
                 conflict
@@ -2042,14 +2607,14 @@ impl<const E: usize> Checker<'_, E> {
                     // refinement; unknowns still use the original query. The
                     // borrowed table is shared by all resources and guards in
                     // this roll, not copied during selected_body recursion.
-                    let entry_owners = self.collect_entry_owners(
-                        (start, end),
-                        &Context::from_source_slots(selections),
-                    );
+                    // Most Roll/key-band pairs have no eligible resource.
+                    // Eligibility is independent of this pure summary, so
+                    // create the same value only at its first actual use.
+                    let mut entry_owners = None;
                     // Collection already contains each complete resource key once.
                     // Reentry checks quantify over those keys, not every ordinary
                     // message followed by another search for its first transfer.
-                    let mut index = 0;
+                    let mut index = key_band.0;
                     while index < self.query.symbols.len() {
                         let Some(symbol) = self.query.symbols[index] else {
                             panic!("collected reentry resource");
@@ -2058,11 +2623,20 @@ impl<const E: usize> Checker<'_, E> {
                         // A resource with no later transfer keeps that owner and
                         // has no departure for this reentry check to inspect.
                         if self.reentry_key(symbol, (start, end)) {
+                            if entry_owners.is_none() {
+                                entry_owners = Some(self.collect_entry_owners(
+                                    (start, end),
+                                    &Context::from_source_slots(selections),
+                                ));
+                            }
                             let body = Body {
                                 source: inner,
                                 start,
                                 key: symbol.key,
-                                entry_owners: &entry_owners,
+                                entry_owners: match &entry_owners {
+                                    Some(owners) => owners,
+                                    None => unreachable!(),
+                                },
                             };
                             if !self.selected_body(
                                 &body,
@@ -2072,11 +2646,22 @@ impl<const E: usize> Checker<'_, E> {
                             ) {
                                 return Some((start, symbol.key));
                             }
+                            if source.roll_allows_empty()
+                                && !self.nullable_selected_origins(&body, selections)
+                            {
+                                return Some((start, symbol.key));
+                            }
                         }
-                        index += 1;
+                        // A next symbol outside the table terminates the band;
+                        // the addition is bounded by the original table length.
+                        index = if self.query.symbols.len() - index <= key_band.1 {
+                            self.query.symbols.len()
+                        } else {
+                            index + key_band.1
+                        };
                     }
                 }
-                self.nested(inner, start, selections, interval)
+                self.nested(inner, start, selections, interval, key_band)
             }
         }
     }
@@ -2131,3 +2716,735 @@ impl<const E: usize> Checker<'_, E> {
         false
     }
 }
+
+// cfg(hibana_profile)-only diagnostic. Append to ownership/actors/reentry.rs.
+// The original conflict walk and both acceptance predicates stay unchanged.
+#[cfg(hibana_profile)]
+pub(super) fn inspect<const S: usize, const E: usize, const D: usize>(
+    source: &Source<'_>,
+    image: &ActorImage<E, D>,
+    facts: &Scratch<S, E>,
+) -> Option<crate::g::profiling::ReentryInspection> {
+    with_source_capacity!(source.event_count(), |WORK| {
+        let checker = Checker::<WORK>::validated(source, image, facts);
+        let (start, key) = checker.conflict_in((0, source.event_count()))?;
+        checker.inspect_rejected_body(source, 0, (start, key), &mut [None; WORK])
+    })
+}
+
+#[cfg(hibana_profile)]
+impl<const E: usize> Checker<'_, E> {
+    fn inspect_rejected_body(
+        &self,
+        source: &Source<'_>,
+        start: usize,
+        rejected: (usize, EndpointKey),
+        selections: &mut [Option<Arm>; E],
+    ) -> Option<crate::g::profiling::ReentryInspection> {
+        if rejected.0 < start || rejected.0 >= start + source.event_count() {
+            return None;
+        }
+        match source {
+            Source::Send(_) => None,
+            Source::Seq(left, right, _) | Source::Par(left, right, _) => self
+                .inspect_rejected_body(left, start, rejected, selections)
+                .or_else(|| {
+                    self.inspect_rejected_body(
+                        right,
+                        start + left.event_count(),
+                        rejected,
+                        selections,
+                    )
+                }),
+            Source::Route { left, right, .. } => {
+                let split = start + left.event_count();
+                selections[split] = Some(Arm::Left);
+                let mut found = self.inspect_rejected_body(left, start, rejected, selections);
+                if found.is_none() {
+                    selections[split] = Some(Arm::Right);
+                    found = self.inspect_rejected_body(right, split, rejected, selections);
+                }
+                selections[split] = None;
+                found
+            }
+            Source::Roll(inner, _) => {
+                if start != rejected.0 {
+                    return self.inspect_rejected_body(inner, start, rejected, selections);
+                }
+                let is_queried_key = self.query.symbols.iter().flatten().any(|symbol| {
+                    symbol.key.same(rejected.1)
+                        && self.reentry_key(*symbol, (start, start + inner.event_count()))
+                });
+                if !is_queried_key {
+                    return self.inspect_rejected_body(inner, start, rejected, selections);
+                }
+                let entry_owners = self.collect_entry_owners(
+                    (start, start + inner.event_count()),
+                    &Context::from_source_slots(selections),
+                );
+                let body = Body {
+                    source: inner,
+                    start,
+                    key: rejected.1,
+                    entry_owners: &entry_owners,
+                };
+                let owner = self
+                    .entry_owner(&body, rejected.1, &Context::from_source_slots(selections))
+                    .ok();
+                let ordinary_reentry = self.selected_body(
+                    &body,
+                    selections,
+                    (None, None),
+                    (start, self.departure_limit(&body)),
+                );
+                let nullable_origins = !source.roll_allows_empty()
+                    || self.nullable_selected_origins(&body, selections);
+                if ordinary_reentry && nullable_origins {
+                    return self.inspect_rejected_body(inner, start, rejected, selections);
+                }
+                Some(crate::g::profiling::ReentryInspection {
+                    start,
+                    end: start + inner.event_count(),
+                    component: rejected.1.component,
+                    resource: rejected.1.role,
+                    entry_owner: owner,
+                    nullable: source.roll_allows_empty(),
+                    ordinary_reentry,
+                    nullable_origins,
+                    controlled: self
+                        .inspect_controlled(&body, &Context::from_source_slots(selections)),
+                })
+            }
+        }
+    }
+}
+
+// Read-only cfg measurement; delegates to the original interval function.
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_one_reentry_interval(index: usize, count: usize) -> bool {
+        assert!(count != 0 && index < count);
+        Self::reentry_interval(index, count)
+    }
+}
+
+// Measurement-only traversal mirrors nested's source walk. Every per-key
+// predicate below is the original selected_body/nullable_selected_origins.
+// Compare the resulting bool against the original interval before recording.
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_key_cost(
+        index: usize,
+        count: usize,
+        observe: &mut dyn FnMut(crate::g::profiling::ReentryKeyCost),
+    ) -> bool {
+        assert!(count != 0 && index < count);
+        let measured = match &Self::REENTRY_CHECKER {
+            Some(checker) => {
+                let width = checker.root.event_count().div_ceil(count);
+                checker
+                    .profile_nested_key_cost(
+                        checker.root,
+                        0,
+                        &mut [None; CAPACITY],
+                        (index * width, (index + 1) * width),
+                        observe,
+                    )
+                    .is_none()
+            }
+            None => true,
+        };
+        assert_eq!(measured, Self::reentry_interval(index, count));
+        measured
+    }
+}
+
+#[cfg(hibana_profile)]
+impl<const E: usize> Checker<'_, E> {
+    fn profile_nested_key_cost(
+        &self,
+        source: &Source<'_>,
+        start: usize,
+        selections: &mut [Option<Arm>; E],
+        interval: (usize, usize),
+        observe: &mut dyn FnMut(crate::g::profiling::ReentryKeyCost),
+    ) -> Option<(usize, EndpointKey)> {
+        use crate::g::profiling::{ReentryKeyCost, ReentryKeyPhase};
+        if start >= interval.1 || start + source.event_count() <= interval.0 {
+            return None;
+        }
+        match source {
+            Source::Send(_) => None,
+            Source::Seq(left, right, _) | Source::Par(left, right, _) => {
+                match self.profile_nested_key_cost(left, start, selections, interval, observe) {
+                    None => self.profile_nested_key_cost(
+                        right,
+                        start + left.event_count(),
+                        selections,
+                        interval,
+                        observe,
+                    ),
+                    conflict => conflict,
+                }
+            }
+            Source::Route { left, right, .. } => {
+                let split = start + left.event_count();
+                selections[split] = Some(Arm::Left);
+                let mut conflict =
+                    self.profile_nested_key_cost(left, start, selections, interval, observe);
+                if conflict.is_none() {
+                    selections[split] = Some(Arm::Right);
+                    conflict =
+                        self.profile_nested_key_cost(right, split, selections, interval, observe);
+                }
+                selections[split] = None;
+                conflict
+            }
+            Source::Roll(inner, _) => {
+                if start >= interval.0 {
+                    let end = start + inner.event_count();
+                    let entry_owners = self.collect_entry_owners(
+                        (start, end),
+                        &Context::from_source_slots(selections),
+                    );
+                    let mut index = 0;
+                    while index < self.query.symbols.len() {
+                        let Some(symbol) = self.query.symbols[index] else {
+                            panic!("collected reentry resource");
+                        };
+                        if self.reentry_key(symbol, (start, end)) {
+                            let body = Body {
+                                source: inner,
+                                start,
+                                key: symbol.key,
+                                entry_owners: &entry_owners,
+                            };
+                            let mut record = ReentryKeyCost {
+                                start,
+                                end,
+                                component: symbol.key.component,
+                                role: symbol.key.role,
+                                phase: ReentryKeyPhase::OrdinaryBegin,
+                                accepted: None,
+                            };
+                            observe(record);
+                            let ordinary = self.selected_body(
+                                &body,
+                                selections,
+                                (None, None),
+                                (start, self.departure_limit(&body)),
+                            );
+                            record.phase = ReentryKeyPhase::OrdinaryEnd;
+                            record.accepted = Some(ordinary);
+                            observe(record);
+                            if !ordinary {
+                                return Some((start, symbol.key));
+                            }
+                            if source.roll_allows_empty() {
+                                let nullable = self.nullable_selected_origins(&body, selections);
+                                record.phase = ReentryKeyPhase::NullableEnd;
+                                record.accepted = Some(nullable);
+                                observe(record);
+                                if !nullable {
+                                    return Some((start, symbol.key));
+                                }
+                            }
+                        }
+                        index += 1;
+                    }
+                }
+                self.profile_nested_key_cost(inner, start, selections, interval, observe)
+            }
+        }
+    }
+}
+
+// Read-only traversal; original predicates and interval outcome stay checked.
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_nullable_origin_cost(
+        index: usize,
+        count: usize,
+        observe: &mut dyn FnMut(crate::g::profiling::OriginCostRecord),
+    ) -> bool {
+        assert!(count != 0 && index < count);
+        let measured = match &Self::REENTRY_CHECKER {
+            Some(checker) => {
+                let width = checker.root.event_count().div_ceil(count);
+                checker
+                    .profile_nested_origins(
+                        checker.root,
+                        0,
+                        &mut [None; CAPACITY],
+                        (index * width, (index + 1) * width),
+                        observe,
+                    )
+                    .is_none()
+            }
+            None => true,
+        };
+        assert_eq!(measured, Self::reentry_interval(index, count));
+        measured
+    }
+}
+
+#[cfg(hibana_profile)]
+impl<const E: usize> Checker<'_, E> {
+    fn profile_nested_origins(
+        &self,
+        source: &Source<'_>,
+        start: usize,
+        selections: &mut [Option<Arm>; E],
+        interval: (usize, usize),
+        observe: &mut dyn FnMut(crate::g::profiling::OriginCostRecord),
+    ) -> Option<(usize, EndpointKey)> {
+        if start >= interval.1 || start + source.event_count() <= interval.0 {
+            return None;
+        }
+        match source {
+            Source::Send(_) => None,
+            Source::Seq(left, right, _) | Source::Par(left, right, _) => {
+                match self.profile_nested_origins(left, start, selections, interval, observe) {
+                    None => self.profile_nested_origins(
+                        right,
+                        start + left.event_count(),
+                        selections,
+                        interval,
+                        observe,
+                    ),
+                    conflict => conflict,
+                }
+            }
+            Source::Route { left, right, .. } => {
+                let split = start + left.event_count();
+                selections[split] = Some(Arm::Left);
+                let mut conflict =
+                    self.profile_nested_origins(left, start, selections, interval, observe);
+                if conflict.is_none() {
+                    selections[split] = Some(Arm::Right);
+                    conflict =
+                        self.profile_nested_origins(right, split, selections, interval, observe);
+                }
+                selections[split] = None;
+                conflict
+            }
+            Source::Roll(inner, _) => {
+                if start >= interval.0 {
+                    let end = start + inner.event_count();
+                    let entry_owners = self.collect_entry_owners(
+                        (start, end),
+                        &Context::from_source_slots(selections),
+                    );
+                    let mut index = 0;
+                    while index < self.query.symbols.len() {
+                        let Some(symbol) = self.query.symbols[index] else {
+                            panic!("collected reentry resource");
+                        };
+                        if self.reentry_key(symbol, (start, end)) {
+                            let body = Body {
+                                source: inner,
+                                start,
+                                key: symbol.key,
+                                entry_owners: &entry_owners,
+                            };
+                            if !self.selected_body(
+                                &body,
+                                selections,
+                                (None, None),
+                                (start, self.departure_limit(&body)),
+                            ) {
+                                return Some((start, symbol.key));
+                            }
+                            if source.roll_allows_empty()
+                                && !self.profile_nullable_origins(&body, selections, observe)
+                            {
+                                return Some((start, symbol.key));
+                            }
+                        }
+                        index += 1;
+                    }
+                }
+                self.profile_nested_origins(inner, start, selections, interval, observe)
+            }
+        }
+    }
+}
+
+// Original traversal retained only for exact compiler comparisons.
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
+impl<const E: usize> Checker<'_, E> {
+    fn original_nested(
+        &self,
+        source: &Source<'_>,
+        start: usize,
+        selections: &mut [Option<Arm>; E],
+        interval: (usize, usize),
+    ) -> Option<(usize, EndpointKey)> {
+        if start >= interval.1 || start + source.event_count() <= interval.0 {
+            return None;
+        }
+        match source {
+            Source::Send(_) => None,
+            Source::Seq(left, right, _) | Source::Par(left, right, _) => {
+                match self.original_nested(left, start, selections, interval) {
+                    None => self.original_nested(
+                        right,
+                        start + left.event_count(),
+                        selections,
+                        interval,
+                    ),
+                    conflict => conflict,
+                }
+            }
+            Source::Route { left, right, .. } => {
+                let split = start + left.event_count();
+                selections[split] = Some(Arm::Left);
+                let mut conflict = self.original_nested(left, start, selections, interval);
+                if conflict.is_none() {
+                    selections[split] = Some(Arm::Right);
+                    conflict = self.original_nested(right, split, selections, interval);
+                }
+                selections[split] = None;
+                conflict
+            }
+            Source::Roll(inner, _) => {
+                if start >= interval.0 {
+                    let end = start + inner.event_count();
+                    // Every later path used for this roll only refines these
+                    // ancestors. A resolved owner remains the same under that
+                    // refinement; unknowns still use the original query. The
+                    // borrowed table is shared by all resources and guards in
+                    // this roll, not copied during selected_body recursion.
+                    let entry_owners = self.collect_entry_owners(
+                        (start, end),
+                        &Context::from_source_slots(selections),
+                    );
+                    // Collection already contains each complete resource key once.
+                    // Reentry checks quantify over those keys, not every ordinary
+                    // message followed by another search for its first transfer.
+                    let mut index = 0;
+                    while index < self.query.symbols.len() {
+                        let Some(symbol) = self.query.symbols[index] else {
+                            panic!("collected reentry resource");
+                        };
+                        // Ownership validation equates both sides of this roll.
+                        // A resource with no later transfer keeps that owner and
+                        // has no departure for this reentry check to inspect.
+                        if self.reentry_key(symbol, (start, end)) {
+                            let body = Body {
+                                source: inner,
+                                start,
+                                key: symbol.key,
+                                entry_owners: &entry_owners,
+                            };
+                            if !self.selected_body(
+                                &body,
+                                selections,
+                                (None, None),
+                                (start, self.departure_limit(&body)),
+                            ) {
+                                return Some((start, symbol.key));
+                            }
+                            if source.roll_allows_empty()
+                                && !self.nullable_selected_origins(&body, selections)
+                            {
+                                return Some((start, symbol.key));
+                            }
+                        }
+                        index += 1;
+                    }
+                }
+                self.original_nested(inner, start, selections, interval)
+            }
+        }
+    }
+}
+// Read-only exact comparison, absent from ordinary compilation.
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
+#[derive(Debug)]
+struct PartitionComparison {
+    symbols: usize,
+    original: Option<(usize, EndpointKey)>,
+    #[cfg(hibana_profile)]
+    intervals: [bool; 16],
+    partitions: [Option<(usize, EndpointKey)>; 16],
+}
+
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
+impl<const E: usize> Checker<'_, E> {
+    fn compare_key_partitions(&self) -> PartitionComparison {
+        let all = (0, self.root.event_count());
+        let mut path = [None; E];
+        let original = self.original_nested(self.root, 0, &mut path, all);
+        assert_eq!(path, [None; E], "original diagnostic path not restored");
+        assert_eq!(
+            self.conflict_in(all),
+            original,
+            "first original diagnostic changed"
+        );
+        let diagnostic = self.nested(self.root, 0, &mut path, all, (0, 1));
+        assert_eq!(diagnostic, original);
+        assert_eq!(path, [None; E], "new diagnostic path not restored");
+
+        let mut intervals = [false; 16];
+        let mut partitions = [None; 16];
+        let width = all.1.div_ceil(16);
+        for part in 0..16 {
+            let interval = (part * width, (part + 1) * width);
+            let old = self.original_nested(self.root, 0, &mut path, interval);
+            assert_eq!(path, [None; E], "original interval path not restored");
+            assert_eq!(self.conflict_in(interval), old);
+            intervals[part] = old.is_none();
+            partitions[part] = self.nested(self.root, 0, &mut path, all, (part, 16));
+            assert_eq!(path, [None; E], "partition path not restored");
+            assert_eq!(self.conflict_by_key(part, 16), partitions[part]);
+            if let Some((_, key)) = partitions[part] {
+                let index = self
+                    .query
+                    .symbols
+                    .iter()
+                    .position(|symbol| matches!(symbol, Some(symbol) if symbol.key == key))
+                    .expect("partition returned an uncollected full key");
+                assert_eq!(index % 16, part);
+            }
+        }
+        assert_eq!(
+            intervals.iter().all(|accepted| *accepted),
+            original.is_none()
+        );
+        assert_eq!(partitions.iter().all(Option::is_none), original.is_none());
+        PartitionComparison {
+            symbols: self.query.symbols.len(),
+            original,
+            #[cfg(hibana_profile)]
+            intervals,
+            partitions,
+        }
+    }
+}
+
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_key_partitions() -> crate::g::profiling::ReentryKeyPartitions
+    {
+        assert_eq!(Self::REENTRY_PARTITIONS, 16);
+        let comparison = match &Self::REENTRY_CHECKER {
+            Some(checker) => checker.compare_key_partitions(),
+            None => PartitionComparison {
+                symbols: 0,
+                original: None,
+                intervals: [true; 16],
+                partitions: [None; 16],
+            },
+        };
+        let display = |(start, key): (usize, EndpointKey)| (start, key.component, key.role);
+        crate::g::profiling::ReentryKeyPartitions {
+            symbols: comparison.symbols,
+            original: comparison.original.map(display),
+            original_intervals: comparison.intervals,
+            partitions: comparison.partitions.map(|part| part.map(display)),
+        }
+    }
+}
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_nonrepeating_index()
+    -> crate::g::profiling::NonrepeatingIndex {
+        match &Self::REENTRY_CHECKER {
+            Some(checker) => checker.compare_nonrepeating_index(),
+            None => crate::g::profiling::NonrepeatingIndex::default(),
+        }
+    }
+}
+// Exact original loop, kept independent of the new early exit.
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
+impl<const E: usize> Checker<'_, E> {
+    const fn original_before(&self, first: usize, second: usize) -> bool {
+        if first >= second {
+            return false;
+        }
+        let mut split = self.event_scopes[first].1;
+        while split != 0 {
+            let (scope, _, parent) = self.scopes[split as usize];
+            if split as usize <= second && second < scope.stop as usize {
+                return false;
+            }
+            split = parent;
+        }
+        true
+    }
+}
+#[cfg(hibana_profile)]
+impl<const E: usize> Checker<'_, E> {
+    fn counted_before(&self, first: usize, second: usize, early: bool) -> (bool, usize, bool) {
+        if first >= second {
+            return (false, 0, false);
+        }
+        let mut reads = 0;
+        let mut split = self.event_scopes[first].1;
+        while split != 0 {
+            if early && second < split as usize {
+                return (true, reads, true);
+            }
+            let (scope, _, parent) = self.scopes[split as usize];
+            reads += 1;
+            assert!(reads <= E, "source exclusion chain did not terminate");
+            if split as usize <= second && second < scope.stop as usize {
+                return (false, reads, false);
+            }
+            split = parent;
+        }
+        (true, reads, false)
+    }
+
+    fn compare_before_pair(
+        &self,
+        first: usize,
+        second: usize,
+        totals: &mut crate::g::profiling::BeforeAncestors,
+    ) {
+        let original = self.original_before(first, second);
+        let (old, old_reads, _) = self.counted_before(first, second, false);
+        let (new, new_reads, early) = self.counted_before(first, second, true);
+        assert_eq!(old, original, "counted original at ({first},{second})");
+        assert_eq!(new, original, "counted early at ({first},{second})");
+        assert_eq!(
+            self.before(first, second),
+            original,
+            "production at ({first},{second})"
+        );
+        assert!(new_reads <= old_reads);
+        totals.queried_pairs += 1;
+        totals.original_scope_reads += old_reads;
+        totals.early_scope_reads += new_reads;
+        totals.early_successes += usize::from(early);
+        totals.bound_rejections += usize::from(first >= second);
+        totals.longest_chain = totals.longest_chain.max(old_reads);
+    }
+
+    fn compare_before_ancestors(&self) -> crate::g::profiling::BeforeAncestors {
+        let mut totals = crate::g::profiling::BeforeAncestors {
+            source_rows: self.events.len(),
+            ..Default::default()
+        };
+        for split in 1..E {
+            let (scope, _, parent) = self.scopes[split];
+            if scope.stop != 0 {
+                assert_eq!(scope.split as usize, split);
+                assert!(split < scope.stop as usize);
+                assert!(scope.stop as usize <= self.events.len());
+            }
+            if parent != 0 {
+                assert!(split < parent as usize);
+                assert!((parent as usize) < self.events.len());
+                totals.nonzero_parent_links += 1;
+            }
+        }
+        // Every real ordinal pair, plus invalid targets that the old loop
+        // accepts as pure order queries without indexing the target.
+        for first in 0..self.events.len() {
+            for second in (0..self.events.len()).chain([self.events.len(), E, usize::MAX]) {
+                self.compare_before_pair(first, second, &mut totals);
+            }
+        }
+        // First/second guard refusal never dereferences an invalid first row.
+        for (first, second) in [
+            (self.events.len(), self.events.len()),
+            (E, E),
+            (usize::MAX, usize::MAX),
+            (usize::MAX, 0),
+        ] {
+            self.compare_before_pair(first, second, &mut totals);
+        }
+        // Capacity padding keeps the original zero-link behavior too.
+        for first in [self.events.len(), E.saturating_sub(1)] {
+            if first < E {
+                self.compare_before_pair(first, usize::MAX, &mut totals);
+            }
+        }
+        totals
+    }
+}
+
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_before_ancestors() -> crate::g::profiling::BeforeAncestors {
+        match &Self::REENTRY_CHECKER {
+            Some(checker) => checker.compare_before_ancestors(),
+            None => crate::g::profiling::BeforeAncestors::default(),
+        }
+    }
+}
+
+// Literal old loop, retained independently for exact query/boundary comparison.
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
+impl<const E: usize> Checker<'_, E> {
+    const fn original_first_receiver_candidate(&self, receiver: u8, begin: usize) -> usize {
+        if self.constant_actor_count.is_none() {
+            return begin;
+        }
+        let mut event = self.first_receiver[receiver as usize] as usize;
+        while event < begin {
+            event = self.next_receiver[event] as usize;
+        }
+        event
+    }
+}
+
+#[cfg(hibana_profile)]
+impl<const E: usize> Checker<'_, E> {
+    fn compare_receiver_candidates(&self) -> crate::g::profiling::ReceiverCandidates {
+        let mut totals = crate::g::profiling::ReceiverCandidates {
+            source_rows: self.events.len(),
+            conditional: self.constant_actor_count.is_none(),
+            ..Default::default()
+        };
+        assert!(self.events.len() <= u16::MAX as usize);
+        for receiver in 0..=u8::MAX {
+            for begin in (0..=self.events.len()).chain(
+                [self.events.len() + 1, E, u16::MAX as usize]
+                    .into_iter()
+                    .filter(|begin| *begin <= u16::MAX as usize),
+            ) {
+                let old = self.original_first_receiver_candidate(receiver, begin);
+                let actual = self.first_receiver_candidate(receiver, begin);
+                assert_eq!(actual, old, "receiver={receiver} begin={begin}");
+                totals.queries += 1;
+                totals.exact_begin += usize::from(actual == begin);
+                totals.absent += usize::from(actual == u16::MAX as usize);
+                if begin > self.events.len() {
+                    totals.supplemental_bounds += 1;
+                }
+            }
+            if self.constant_actor_count.is_none() {
+                assert_eq!(
+                    self.first_receiver_candidate(receiver, usize::MAX),
+                    usize::MAX
+                );
+                assert_eq!(
+                    self.original_first_receiver_candidate(receiver, usize::MAX),
+                    usize::MAX
+                );
+                totals.queries += 1;
+                totals.supplemental_bounds += 1;
+            }
+        }
+        totals
+    }
+}
+
+#[cfg(hibana_profile)]
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    pub(in crate::g::source) fn profile_receiver_candidates()
+    -> crate::g::profiling::ReceiverCandidates {
+        match &Self::REENTRY_CHECKER {
+            Some(checker) => checker.compare_receiver_candidates(),
+            None => crate::g::profiling::ReceiverCandidates::default(),
+        }
+    }
+}
+
+// cfg-only comprehensive count replay; normal code is byte-preserved.
+#[cfg(hibana_profile)]
+#[path = "reentry/full_cost141.rs"]
+mod full_cost141;

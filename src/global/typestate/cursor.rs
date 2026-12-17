@@ -66,6 +66,11 @@ impl CursorInvariantError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SendPreviewError {
     Unavailable,
+    InactiveResolverArm {
+        scope: ScopeId,
+        selected: u8,
+        original: usize,
+    },
     Invariant,
     OutOfOrder,
     OtherViewPending,
@@ -302,11 +307,6 @@ impl EventCursorMachine {
             .route_arm_first_operation(slot, arm, false)?;
         let event = crate::invariant_some(self.event_program().event_row_at(idx));
         Some((StateIndex::from_usize(idx), event.atom().label))
-    }
-
-    #[inline(always)]
-    fn route_controller_role(&self, scope_id: ScopeId) -> u8 {
-        self.program_ref().route_controller_role(scope_id)
     }
 
     #[inline(always)]

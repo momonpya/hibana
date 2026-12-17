@@ -1,7 +1,7 @@
 use super::{EndpointHandle, NonNull};
 use crate::{
     endpoint::kernel::{PublicSlotOwnership, ResidentActor},
-    rendezvous::core::{EndpointLeaseId, EndpointOperationLease},
+    rendezvous::core::{EndpointLeaseId, EndpointOperationLease, Rendezvous},
     session::{cluster::core::SessionCluster, types::RendezvousId},
     transport::Transport,
 };
@@ -25,14 +25,86 @@ impl<T: Transport> Drop for PublishedSlot<'_, T> {
     }
 }
 
-/// The transport borrow outlives the actor. This field follows the lease in
-/// ClosingViews, so notifications always run after access has been restored.
-struct WakeAfterClose<'r, T: Transport>(Option<&'r T>);
+/// These borrows outlive the actor. This field follows ClosingViews' lease,
+/// so callbacks run after access and the published slot have been released.
+struct WakeAfterClose<'r, T: Transport> {
+    rendezvous: &'r Rendezvous<'r, 'r, T>,
+    transport: Option<&'r T>,
+}
 
 impl<T: Transport> Drop for WakeAfterClose<'_, T> {
     fn drop(&mut self) {
-        if let Some(transport) = self.0 {
+        self.rendezvous.flush_pending_endpoint_wakes(None);
+        if let Some(transport) = self.transport {
             transport.wake_resolved_receivers();
+        }
+    }
+}
+
+/// The public call retains its issued carrier through this notification.
+/// The rendezvous records actual cleanup by actor identity, including a drop
+/// inside another actor's callback. Delegation preserves all lane guards and
+/// cannot create or cancel these notification records.
+struct WakeAfterAccess<'a, 'r, T: Transport> {
+    actor: &'a ResidentActor<'r, T>,
+    completed: bool,
+}
+
+impl<T: Transport> Drop for WakeAfterAccess<'_, '_, T> {
+    fn drop(&mut self) {
+        let context = &self.actor.context;
+        let rendezvous = context.session.rendezvous();
+        let slot = context.public_slot;
+        let generation = context.public_generation.get();
+        let fault = context.session.cluster().session_fault(
+            context.public_rv,
+            slot,
+            generation,
+            context.sid,
+        );
+        let transport = T::NOTIFY_RECV_RESOLUTION.then(|| rendezvous.transport());
+        let notified = rendezvous.flush_pending_endpoint_wakes(Some((slot, generation)));
+        if !notified && (self.completed || fault.is_some()) {
+            rendezvous.wake_actor_endpoint_waiters(slot, generation, None);
+        }
+        // No actor reference is used after an arbitrary wake callback.
+        if let Some(transport) = transport {
+            transport.wake_resolved_receivers();
+        }
+    }
+}
+
+/// Field order releases the lease before notifications, on return or unwind.
+/// If draining unwinds, Rust still drops these fields in the same order.
+pub(super) struct PublicActorAccess<'a, 'r, T: Transport> {
+    lease: EndpointOperationLease<'r>,
+    wake: WakeAfterAccess<'a, 'r, T>,
+}
+
+impl<'a, 'r, T: Transport> PublicActorAccess<'a, 'r, T> {
+    pub(super) fn new(actor: &'a ResidentActor<'r, T>, lease: EndpointOperationLease<'r>) -> Self {
+        Self {
+            lease,
+            wake: WakeAfterAccess {
+                actor,
+                completed: false,
+            },
+        }
+    }
+
+    pub(super) fn lease(&mut self) -> &mut EndpointOperationLease<'r> {
+        &mut self.lease
+    }
+
+    pub(super) fn completed(&mut self, completed: bool) {
+        self.wake.completed |= completed;
+    }
+}
+
+impl<T: Transport> Drop for PublicActorAccess<'_, '_, T> {
+    fn drop(&mut self) {
+        if !self.wake.actor.drain_retirements() || self.wake.actor.context.live_views.get() == 0 {
+            crate::invariant();
         }
     }
 }
@@ -139,8 +211,11 @@ where
         // When a nested drop cannot acquire the lease, its owning outer call
         // drains notifications. Keep the transport borrow independent of actor
         // storage which can be destroyed below.
-        let notify = (T::NOTIFY_RECV_RESOLUTION && operation_lease.is_some())
-            .then(|| actor.context.session.rendezvous().transport());
+        let wake = WakeAfterClose {
+            rendezvous: actor.context.session.rendezvous(),
+            transport: (T::NOTIFY_RECV_RESOLUTION && operation_lease.is_some())
+                .then(|| actor.context.session.rendezvous().transport()),
+        };
         // SAFETY: immutable header validation above established this role.
         let role = unsafe {
             ptr.cast::<crate::endpoint::carrier::KernelEndpointHeader>()
@@ -155,7 +230,7 @@ where
         let mut closing = ClosingViews {
             actor: actor_ptr,
             lease: operation_lease,
-            _wake: WakeAfterClose(notify),
+            _wake: wake,
             drain_interrupted: true,
         };
         // A callback under a sibling's cursor can only enqueue. The entry

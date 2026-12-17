@@ -26,10 +26,14 @@ impl EventCursor {
 
     /// Only another live occurrence in an opposite parallel arm can make this
     /// send ambiguous. Intersect that arm with the caller's borrowed span.
+    /// A committed choice permanently excludes a nonrepeating occurrence.
+    /// Repeated or merely blocked occurrences still compete: readiness alone
+    /// must not select one of the caller's parallel lanes.
     pub(super) fn has_parallel_send_contract(
         &self,
         selector: MessageSelector,
         source_event: usize,
+        committed_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> bool {
         let program = self.machine().event_program();
         self.program_ref()
@@ -45,8 +49,21 @@ impl EventCursor {
                             selector,
                             program.outbound_candidates(selector.role, selector.label, range),
                         )
-                        .next()
-                        .is_some()
+                        .any(|index| {
+                            let row = crate::invariant_some(self.event_row_at(index));
+                            !self
+                                .program_ref()
+                                .source_nonrepeating(row.effect().dense_ordinal())
+                                || !matches!(
+                                    self.event_conflict_row_admission(
+                                        row.conflict(),
+                                        ScopeId::none(),
+                                        None,
+                                        committed_arm_for_scope,
+                                    ),
+                                    super::ConflictAdmission::Excluded { .. }
+                                )
+                        })
             })
     }
 

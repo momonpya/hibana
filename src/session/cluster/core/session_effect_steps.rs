@@ -75,9 +75,13 @@ where
             return Err(ClusterError::DynamicResolverInvariant { resolver_id });
         };
 
-        let arm = resolver_ref
-            .resolve_decision()
-            .map_err(|_| ClusterError::ResolverReject { resolver_id })?;
+        let arm = resolver_ref.resolve_decision().map_err(|error| {
+            if error.is_unavailable() {
+                ClusterError::ResolverUnavailable { resolver_id }
+            } else {
+                ClusterError::ResolverReject { resolver_id }
+            }
+        })?;
         Ok(arm)
     }
 }

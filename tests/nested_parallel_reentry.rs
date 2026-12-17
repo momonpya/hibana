@@ -91,6 +91,9 @@ async fn a_pending_loan_return_leaves_the_workers_parallel_prefix_borrowable()
 mod admission_observations;
 use admission_observations::{observed_poll, record_contracts, record_observation};
 
+#[path = "nested_parallel_reentry/completed_views.rs"]
+mod completed_views;
+
 fn record_visit_polls(direction: &str, arms: [u8; 2], polls: [&str; 3], histories: [String; 4]) {
     record_observation(&format!(
         "{direction} {} {} {} {} {} | {}",

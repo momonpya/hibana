@@ -3,6 +3,12 @@
 use super::super::{Arm, Context, Scope, Selection, Source};
 use super::{ActorImage, ActorRef};
 
+#[path = "knowledge/continuation.rs"]
+mod continuation;
+
+#[path = "knowledge/receipt_frontier.rs"]
+mod receipt_frontier;
+
 #[cfg(kani)]
 #[path = "knowledge/kani.rs"]
 mod kani;
@@ -172,7 +178,7 @@ pub(super) const fn conflict<const E: usize, const D: usize>(
     if source.event_count() != image.event_len {
         panic!("choice-knowledge source and actor image disagree");
     }
-    Checker { image }.nested_conflict(source, 0, &Context::new(&[]))
+    Checker { image }.nested_conflict(source, source, 0, &Context::new(&[]))
 }
 
 struct Checker<'a, const E: usize, const D: usize> {
@@ -532,6 +538,7 @@ impl<const E: usize, const D: usize> Checker<'_, E, D> {
 
     const fn nested_conflict(
         &self,
+        root: &Source<'_>,
         source: &Source<'_>,
         start: usize,
         path: &Context<'_>,
@@ -539,17 +546,18 @@ impl<const E: usize, const D: usize> Checker<'_, E, D> {
         match source {
             Source::Send(_) => None,
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
-                if let Some(conflict) = self.nested_conflict(left, start, path) {
+                if let Some(conflict) = self.nested_conflict(root, left, start, path) {
                     return Some(conflict);
                 }
-                self.nested_conflict(right, start + left.event_count(), path)
+                self.nested_conflict(root, right, start + left.event_count(), path)
             }
-            Source::Roll(body, _) => self.nested_conflict(body, start, path),
+            Source::Roll(body, _) => self.nested_conflict(root, body, start, path),
             Source::Route { left, right, .. } => {
                 let scope = route_scope(start, left, right);
                 let controller = self.image.events[start].sender;
-                // Keep the current conservative merge rule: a noncontroller
-                // actor must participate in both alternatives or neither.
+                // Equal participation remains the ordinary rule. A fixed
+                // observer absent from one arm additionally has the narrow
+                // source-certified incoming-continuation rule below.
                 if self.image.choice_len == 0 {
                     // With fixed physical actors, exact arm membership is a
                     // bit set. Compare both sets once instead of rescanning
@@ -567,12 +575,32 @@ impl<const E: usize, const D: usize> Checker<'_, E, D> {
                         if byte == controller.0 as usize / 8 {
                             difference &= !(1 << (controller.0 % 8));
                         }
-                        if difference != 0 {
-                            return Some((
+                        while difference != 0 {
+                            let role = (byte * 8 + difference.trailing_zeros() as usize) as u8;
+                            if !self.erased_actor_continuation(
+                                root,
                                 scope,
-                                Some((byte * 8 + difference.trailing_zeros() as usize) as u8),
-                                None,
-                            ));
+                                role,
+                                controller.0 as u8,
+                            ) && !self.receipt_frontier_allows(
+                                root,
+                                if left_members[byte] & (1 << (role % 8)) != 0 {
+                                    left
+                                } else {
+                                    right
+                                },
+                                if left_members[byte] & (1 << (role % 8)) != 0 {
+                                    start
+                                } else {
+                                    scope.split as usize
+                                },
+                                scope,
+                                role,
+                                controller.0 as u8,
+                            ) {
+                                return Some((scope, Some(role), None));
+                            }
+                            difference &= difference - 1;
                         }
                         byte += 1;
                     }
@@ -634,10 +662,10 @@ impl<const E: usize, const D: usize> Checker<'_, E, D> {
                     }
                     arm += 1;
                 }
-                if let Some(conflict) = self.nested_conflict(left, start, &left_path) {
+                if let Some(conflict) = self.nested_conflict(root, left, start, &left_path) {
                     return Some(conflict);
                 }
-                self.nested_conflict(right, scope.split as usize, &right_path)
+                self.nested_conflict(root, right, scope.split as usize, &right_path)
             }
         }
     }

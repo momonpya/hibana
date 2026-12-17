@@ -428,13 +428,13 @@ fn resident_route_scope_decoding_accepts_exact_domain() {
 
 #[kani::proof]
 fn resident_roll_scope_decoding_accepts_exact_domain() {
-    let raw_ordinal: u16 = kani::any();
-    let decoded = decode_resident_roll_scope(raw_ordinal);
-    let expected = raw_ordinal < ScopeId::LOCAL_CAPACITY;
+    let raw_ordinal_and_minimum: u16 = kani::any();
+    let decoded = decode_resident_roll_scope(raw_ordinal_and_minimum);
+    let expected = raw_ordinal_and_minimum < ScopeId::LOCAL_CAPACITY * 2;
 
     assert!(decoded.is_some() == expected);
     if let Some(scope) = decoded {
-        assert!(scope.local_ordinal() == raw_ordinal);
+        assert!(scope.local_ordinal() == raw_ordinal_and_minimum % ScopeId::LOCAL_CAPACITY);
     }
 }
 

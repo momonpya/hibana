@@ -6,6 +6,32 @@ impl<'cfg, T> crate::runtime::SessionKit<'cfg, T>
 where
     T: crate::transport::Transport + 'cfg,
 {
+    pub(super) unsafe fn preview_payload_public_endpoint(
+        ptr: NonNull<()>,
+        effect: crate::eff::EffIndex,
+        label: u8,
+    ) -> Option<crate::eff::EventPayload> {
+        // SAFETY: a completed RouteBranch retains its exclusive target borrow
+        // and live actor allocation. Recover the actor through the original
+        // stored pointer, without widening a shared header reborrow. Progress
+        // and I/O remain untouched; the original program is immutable.
+        let program = unsafe {
+            ptr.cast::<super::KernelEndpointHeader>()
+                .as_ref()
+                .actor()
+                .cast::<crate::endpoint::kernel::ResidentActor<'cfg, T>>()
+                .as_ref()
+                .context
+                .program
+        };
+        let index = effect.dense_ordinal();
+        if index >= program.columns.atom_count() {
+            return None;
+        }
+        let atom = program.event_atom_at(index);
+        (atom.label == label).then_some(atom.payload)
+    }
+
     pub(super) unsafe fn init_public_offer_state_raw(
         ptr: NonNull<()>,
         handle: OperationHandle,
@@ -42,13 +68,14 @@ where
     pub(super) unsafe fn poll_offer_public_endpoint(
         ptr: NonNull<()>,
         handle: OperationHandle,
+        mode: crate::endpoint::OfferMode,
         cx: &mut Context<'_>,
-        out: *mut Poll<crate::endpoint::RecvResult<u8>>,
+        out: *mut Poll<crate::endpoint::RecvResult<crate::endpoint::public_types::PreviewMessage>>,
     ) {
         let mut waiters = WaiterTransfer::with_replacement(cx.waker());
         unsafe {
             // SAFETY: offer polling owns the carrier endpoint slot selected by
-            // `handle`; the route label poll result is copied into the out slot
+            // `handle`; the immutable preview snapshot is copied into the out slot
             // after the callback returns.
             Self::with_public_endpoint_mut_publish::<'cfg, _, _>(
                 ptr,
@@ -56,9 +83,10 @@ where
                 Poll::Ready(Err(crate::endpoint::RecvError::Transport(
                     crate::transport::TransportError::Failed,
                 ))),
-                |kernel| kernel.poll_public_offer(cx, &mut waiters),
+                |kernel| kernel.poll_public_offer(mode, cx, &mut waiters),
                 |poll| {
                     OutSlot::new(out).write(poll);
+                    ((), false)
                 },
             )
         };
@@ -75,7 +103,7 @@ where
             out,
         } = request;
         let mut waiters = WaiterTransfer::with_replacement(cx.waker());
-        let should_wake = unsafe {
+        unsafe {
             // SAFETY: branch recv polling owns the carrier endpoint slot
             // selected by `handle`; validation and payload staging stay inside
             // this decode poll callback.
@@ -101,14 +129,9 @@ where
                 |poll| {
                     let should_wake = poll.is_ready();
                     OutSlot::new(out).write(poll);
-                    should_wake
+                    ((), should_wake)
                 },
             )
         };
-        if should_wake {
-            // SAFETY: branch receive has committed and released its kernel
-            // borrow; the consumed branch still retains the carrier Endpoint.
-            unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
-        }
     }
 }

@@ -1,4 +1,63 @@
 // Observe actual I/O overlap and completion without choosing protocol steps.
+// A valid resolver answer can be audited before an inactive send is refused.
+// Preserve the full suffix for the independent source/EPF checker. This accepts
+// no operation commit, choice, reentry, poll, fault or foreign audit record.
+fn refusal_observations_match(
+    receive: bool,
+    (actor, view, session): (u8, u8, u32),
+    input: &[u16],
+    projected: &[hibana::runtime::tap::TapEvent],
+    suffix: &[(usize, hibana::runtime::tap::TapEvent)],
+) -> bool {
+    use hibana::runtime::tap;
+    suffix.iter().all(|&(producer, event)| {
+        let resolver = (event.arg1() & 0xffff) as u16;
+        let site = event.arg1() >> 16;
+        !receive
+            && producer == usize::from(actor)
+            && event.id() == tap::RESOLVER_AUDIT
+            && event.arg0() == session
+            && event.causal_key() >> 8 == u16::from(actor)
+            && event.causal_key() & 255 == u16::from(input.contains(&resolver))
+            && projected.iter().any(|authority| {
+                authority.id() == tap::PROJECTED_CHOICE
+                    && u32::from(authority.causal_key()) == site
+                    && authority.arg0() == u32::from(view)
+                    && authority.arg1() == u32::from(resolver) + 1
+            })
+    })
+}
+
+#[test]
+fn pre_io_refusal_keeps_only_exact_resolver_audits() {
+    use hibana::runtime::tap::{self, TapEvent};
+    let authority = TapEvent::new(0, tap::PROJECTED_CHOICE, 4, 3, 18);
+    let audited = TapEvent::new(20, tap::RESOLVER_AUDIT, (1 << 8) | 1, 2, (4 << 16) | 17);
+    let accepts = |event, producer, input: &[u16], receive| {
+        refusal_observations_match(receive, (1, 3, 2), input, &[authority], &[(producer, event)])
+    };
+    assert!(accepts(audited, 1, &[17], false));
+    assert!(!accepts(audited, 0, &[17], false));
+    assert!(!accepts(audited, 1, &[], false));
+    assert!(!accepts(audited, 1, &[17], true));
+    for changed in [
+        TapEvent::new(20, tap::ENDPOINT_SEND, 257, 2, (4 << 16) | 17),
+        TapEvent::new(20, tap::ROUTE_ARM_SELECTION, 257, 2, (4 << 16) | 17),
+        TapEvent::new(20, tap::SCOPE_REENTRY, 257, 2, (4 << 16) | 17),
+        TapEvent::new(20, tap::RESOLVER_AUDIT, 1, 2, (4 << 16) | 17),
+        TapEvent::new(20, tap::RESOLVER_AUDIT, 256, 2, (4 << 16) | 17),
+        TapEvent::new(20, tap::RESOLVER_AUDIT, 257, 3, (4 << 16) | 17),
+        TapEvent::new(20, tap::RESOLVER_AUDIT, 257, 2, (5 << 16) | 17),
+        TapEvent::new(20, tap::RESOLVER_AUDIT, 257, 2, (4 << 16) | 18),
+    ] {
+        assert!(!accepts(changed, 1, &[17], false), "accepted altered audit: {changed:?}");
+    }
+    let wrong_view = TapEvent::new(0, tap::PROJECTED_CHOICE, 4, 0, 18);
+    assert!(!refusal_observations_match(false, (1, 3, 2), &[17], &[wrong_view], &[(1, audited)]));
+    assert!(!refusal_observations_match(false, (1, 3, 2), &[17], &[], &[(1, audited)]));
+    assert!(refusal_observations_match(true, (1, 3, 2), &[], &[], &[]));
+}
+
 fn operation_state_json(cut: &crate::endpoint::proof_snapshot::OperationCutSnapshot) -> String {
     let target = crate::endpoint::proof_snapshot::operation_cut_json(cut);
     let progress = crate::endpoint::proof_snapshot::observation_json(&cut.actor);

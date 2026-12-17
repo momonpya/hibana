@@ -468,7 +468,8 @@ impl<const N: usize> RoleImageBytes<N> {
                             PackedLaneRange::new(first_entry, roll_entry - first_entry).raw(),
                         );
                     }
-                    let mut packed = PackedRollScopeRow::new(marker.scope_id, row);
+                    let mut packed = PackedRollScopeRow::new(marker.scope_id, row)
+                        .with_allows_empty(marker.roll_allows_empty());
                     if let Some((transfer, witness)) =
                         rows.roll_retirement(eff_list, (marker.scope_id, bounds), &entries)
                     {
@@ -541,3 +542,23 @@ impl<const N: usize> RoleImageBytes<N> {
 #[cfg(all(test, hibana_repo_tests))]
 #[path = "tests/conflict_reuse.rs"]
 mod conflict_reuse;
+
+// Diagnostic-only entry to the exact constructor phase measurement.
+#[cfg(hibana_profile)]
+impl<const N: usize> RoleImageBuild<N> {
+    pub(crate) fn profile_image_ref(
+        &'static self,
+        program: &'static CompiledProgramRef,
+        role: u8,
+        facts: RuntimeRoleFacts,
+    ) -> RoleImageRef {
+        #[cfg(any(unix, windows))]
+        {
+            RoleImageRef::profile_new(program, role, facts, &self.columns, &self.bytes.bytes)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            self.image_ref(program, role, facts)
+        }
+    }
+}

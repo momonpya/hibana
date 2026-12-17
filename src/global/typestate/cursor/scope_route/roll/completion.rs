@@ -617,9 +617,12 @@ impl EventCursor {
         retained_end.filter(|_| self.is_recv_at(target))
     }
 
-    /// An earlier completed visit can keep a later receive enabled while an
-    /// inner parallel region runs in the current visit. The region must be
-    /// wholly inside that retained roll; independent siblings remain required.
+    /// Classify a later operation for parallel borrowing, which performs no
+    /// send or receive. An earlier completed visit can leave a sequential
+    /// successor eligible while an inner parallel region runs again. The
+    /// region must be wholly inside the retained roll; independent siblings
+    /// remain required. Actual operation admission, including outgoing
+    /// prerequisites from the current visit, is unchanged.
     pub(crate) fn retained_roll_continuation_after(
         &self,
         index: usize,
@@ -628,12 +631,10 @@ impl EventCursor {
         if source.start >= source.end {
             return false;
         }
-        let Some((event, direction)) = self.machine().event_program().operation_at(index) else {
+        let Some((event, _)) = self.machine().event_program().operation_at(index) else {
             return false;
         };
-        if direction != crate::global::role_program::RoleLocalDirection::Recv
-            || !self.has_retained_roll_completion()
-        {
+        if !self.has_retained_roll_completion() {
             return false;
         }
         let program = self.program_ref();

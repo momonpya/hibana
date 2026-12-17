@@ -1,6 +1,10 @@
 use super::{
     EndpointError, EndpointOp, RecvResult, RouteBranch,
-    futures::{OfferFuture, OfferFutureLease, RawOfferFuture},
+    futures::{
+        IncomingExceptInterest, IncomingForInterest, IncomingOfferInterest, OfferFuture,
+        OfferFutureLease, RawOfferFuture, StaticOfferInterest, WithSendInterest,
+    },
+    public_types::PreviewMessage,
 };
 use core::{
     future::Future,
@@ -10,7 +14,9 @@ use core::{
 
 impl<'e, 'r, const ROLE: u8> RouteBranch<'e, 'r, ROLE> {
     #[inline]
-    pub(crate) fn from_parts(target: super::target::OperationTarget<'e, 'r, ROLE, u8>) -> Self {
+    pub(crate) fn from_parts(
+        target: super::target::OperationTarget<'e, 'r, ROLE, PreviewMessage>,
+    ) -> Self {
         Self { target }
     }
 
@@ -22,7 +28,24 @@ impl<'e, 'r, const ROLE: u8> RouteBranch<'e, 'r, ROLE> {
     /// Reading the label does not advance the protocol or invoke a resolver.
     #[inline]
     pub fn label(&self) -> u8 {
-        *self.target.metadata()
+        self.target.metadata().label
+    }
+
+    /// Whether the previewed resident operation has `M`'s message contract.
+    ///
+    /// Compares the logical label and complete compiled wire schema or Endpoint
+    /// role. This is not a Rust nominal-type, direction or permission test.
+    /// A terminal arm without a resident event returns false. Reading the saved
+    /// original row does not poll, invoke a resolver or advance the protocol.
+    /// The eventual typed send or receive retains all its original checks.
+    #[inline]
+    pub fn is<M: crate::g::Message>(&self) -> bool {
+        let message = self.target.metadata();
+        message.label == M::LOGICAL_LABEL
+            && message.effect().is_some_and(|effect| {
+                self.target.preview_payload(effect, message.label)
+                    == Some(crate::global::payload_kind::<M>())
+            })
     }
 
     /// Receive the payload of the previewed operation.
@@ -87,7 +110,11 @@ impl<'e, 'r, const ROLE: u8> RawOfferFuture<'e, 'r, ROLE> {
     }
 
     #[inline]
-    pub(super) fn poll_raw(&mut self, cx: &mut Context<'_>) -> Poll<RecvResult<u8>> {
+    pub(super) fn poll_raw(
+        &mut self,
+        mode: super::OfferMode,
+        cx: &mut Context<'_>,
+    ) -> Poll<RecvResult<PreviewMessage>> {
         if self.endpoint.is_interrupted() {
             return Poll::Ready(Err(crate::endpoint::RecvError::Interrupted));
         }
@@ -99,15 +126,15 @@ impl<'e, 'r, const ROLE: u8> RawOfferFuture<'e, 'r, ROLE> {
             }
             OfferFutureLease::RestoreOnDrop | OfferFutureLease::Faulted => {}
         }
-        match self.endpoint.poll_offer(cx) {
+        match self.endpoint.poll_offer(mode, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => {
                 *self.endpoint.metadata_mut() = OfferFutureLease::Completed;
                 Poll::Ready(Err(err))
             }
-            Poll::Ready(Ok(label)) => {
+            Poll::Ready(Ok(message)) => {
                 *self.endpoint.metadata_mut() = OfferFutureLease::Completed;
-                Poll::Ready(Ok(label))
+                Poll::Ready(Ok(message))
             }
         }
     }
@@ -116,24 +143,62 @@ impl<'e, 'r, const ROLE: u8> RawOfferFuture<'e, 'r, ROLE> {
 impl<'e, 'r, const ROLE: u8> OfferFuture<'e, 'r, ROLE> {
     #[inline]
     pub(super) fn new(endpoint: super::target::OperationTarget<'e, 'r, ROLE>) -> Self {
+        Self::selecting(endpoint)
+    }
+
+    #[inline]
+    pub(super) fn incoming(
+        endpoint: super::target::OperationTarget<'e, 'r, ROLE>,
+    ) -> OfferFuture<'e, 'r, ROLE, IncomingOfferInterest> {
+        OfferFuture::selecting(endpoint)
+    }
+
+    #[inline]
+    pub(super) fn with_send<M: super::MessageSet>(
+        endpoint: super::target::OperationTarget<'e, 'r, ROLE>,
+    ) -> OfferFuture<'e, 'r, ROLE, WithSendInterest<M>> {
+        OfferFuture::selecting(endpoint)
+    }
+
+    #[inline]
+    pub(super) fn incoming_except<Messages: super::MessageSet>(
+        endpoint: super::target::OperationTarget<'e, 'r, ROLE>,
+    ) -> OfferFuture<'e, 'r, ROLE, IncomingExceptInterest<Messages>> {
+        OfferFuture::selecting(endpoint)
+    }
+
+    #[inline]
+    pub(super) fn incoming_for<Messages: super::MessageSet>(
+        endpoint: super::target::OperationTarget<'e, 'r, ROLE>,
+    ) -> OfferFuture<'e, 'r, ROLE, IncomingForInterest<Messages>> {
+        OfferFuture::selecting(endpoint)
+    }
+}
+
+impl<'e, 'r, const ROLE: u8, Interest> OfferFuture<'e, 'r, ROLE, Interest> {
+    #[inline]
+    pub(super) fn selecting(endpoint: super::target::OperationTarget<'e, 'r, ROLE>) -> Self {
         Self {
             raw: RawOfferFuture::new(endpoint),
+            interest: core::marker::PhantomData,
         }
     }
 }
 
-impl<'e, 'r, const ROLE: u8> Future for OfferFuture<'e, 'r, ROLE> {
+impl<'e, 'r, const ROLE: u8, Interest: StaticOfferInterest> Future
+    for OfferFuture<'e, 'r, ROLE, Interest>
+{
     type Output = core::result::Result<RouteBranch<'e, 'r, ROLE>, EndpointError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        match this.raw.poll_raw(cx) {
+        match this.raw.poll_raw(Interest::mode(), cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(EndpointError::new(EndpointOp::Offer, err))),
-            Poll::Ready(Ok(label)) => {
+            Poll::Ready(Ok(message)) => {
                 // SAFETY: the completed future will not poll or restore the preview.
                 Poll::Ready(Ok(RouteBranch::from_parts(unsafe {
-                    this.raw.endpoint.completed_preview(label)
+                    this.raw.endpoint.completed_preview(message)
                 })))
             }
         }
@@ -142,7 +207,7 @@ impl<'e, 'r, const ROLE: u8> Future for OfferFuture<'e, 'r, ROLE> {
 
 impl<'e, 'r, const ROLE: u8> Drop for RawOfferFuture<'e, 'r, ROLE> {
     fn drop(&mut self) {
-        if *self.endpoint.metadata_mut() == OfferFutureLease::RestoreOnDrop {
+        if *self.endpoint.metadata() == OfferFutureLease::RestoreOnDrop {
             /* SAFETY: this offer future still owns the restore-on-drop lease.
             Dropping it releases the public offer state before another endpoint
             operation can borrow the same endpoint. */

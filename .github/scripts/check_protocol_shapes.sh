@@ -68,6 +68,16 @@ fi
 source_hashes() {
   hibana_protocol_population_inputs "$ROOT_DIR"
 }
+measure() {
+  local output="$1"
+  shift
+  if [[ -x /usr/bin/time ]]; then
+    /usr/bin/time -p -o "$output" "$@"
+  else
+    cargo +"${TOOLCHAIN:-stable}" run --quiet --locked --manifest-path "${ROOT_DIR}/.github/ci-tests/Cargo.toml" \
+      --bin protocol-shape-runs -- --measure "$output" -- "$@"
+  fi
+}
 if [[ "$check" == true ]]; then
   temporary="$(mktemp)"
   trap 'rm -f -- "$temporary"' EXIT
@@ -110,7 +120,7 @@ cargo +"${TOOLCHAIN:-stable}" run --locked --manifest-path "${ROOT_DIR}/.github/
   cd "${OUTPUT}"
   shasum -a 256 src/bin/diagnose.rs > diagnosis-source.sha256
 )
-/usr/bin/time -p -o "${OUTPUT}/diagnose.time" \
+measure "${OUTPUT}/diagnose.time" \
   cargo +"${TOOLCHAIN:-stable}" run --manifest-path "${OUTPUT}/Cargo.toml" --target-dir "${OUTPUT}/target" --bin diagnose \
     > "${OUTPUT}/diagnostics.tsv"
 cargo +"${TOOLCHAIN:-stable}" run --locked --manifest-path "${ROOT_DIR}/.github/ci-tests/Cargo.toml" \
@@ -147,12 +157,12 @@ if [[ "$(cat "${OUTPUT}/inputs.json")" == '[]' ]]; then
   exit 0
 fi
 rm -rf "${OUTPUT}/observations" "${OUTPUT}/scope-observations"
-/usr/bin/time -p -o "${OUTPUT}/native.time" \
+measure "${OUTPUT}/native.time" \
   cargo +"${TOOLCHAIN:-stable}" run --locked --manifest-path "${ROOT_DIR}/.github/ci-tests/Cargo.toml" \
     --bin protocol-shape-runs -- "${ROOT_DIR}" "${OUTPUT}"
 shasum -a 256 "${ROOT_DIR}/Cargo.lock" "${OUTPUT}/Cargo.lock" > "${OUTPUT}/dependencies.sha256"
 CHECKER="$(bash "${ROOT_DIR}/.github/scripts/build_protocol_checker.sh")"
-/usr/bin/time -p -o "${OUTPUT}/oracle.time" \
+measure "${OUTPUT}/oracle.time" \
   "${CHECKER}" \
   "${OUTPUT}/inputs.json" "${OUTPUT}/observations" | tee "${OUTPUT}/oracle.log"
 for capture in "${OUTPUT}"/captures/*.jsonl; do

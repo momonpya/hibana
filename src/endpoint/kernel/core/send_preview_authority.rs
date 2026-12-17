@@ -3,6 +3,12 @@ use super::{
     state_index_to_usize,
 };
 
+pub(in crate::endpoint::kernel::core) enum ControllerSendPreview {
+    Unresolved,
+    Selected(u8),
+    Unavailable,
+}
+
 impl<'r, T> OperationKernel<'_, 'r, T>
 where
     T: Transport + 'r,
@@ -17,9 +23,7 @@ where
             return Err(SendError::PhaseInvariant);
         };
         let branch_meta = branch.branch_meta;
-        let Some(choice) = branch_meta.choice else {
-            return Err(SendError::PhaseInvariant);
-        };
+        let choice = branch_meta.choice;
         let has_offered_frame = branch.offered_frame.is_some();
 
         if !matches!(
@@ -62,8 +66,32 @@ where
         if meta.label != branch_meta.label
             || meta.frame_label != branch_meta.frame_label
             || meta.lane != branch_meta.lane_wire
-            || meta.route_scope != choice.scope_id
+            || meta.eff_index != branch_meta.eff_index
         {
+            return Err(SendError::PhaseInvariant);
+        }
+        let Some(choice) = choice else {
+            if branch_meta.kind != BranchKind::ArmSend
+                || meta.origin.is_session()
+                || !meta.route_scope.is_none()
+                || meta.route_arm.is_some()
+                || meta.selected_route_arm.is_some()
+                || self
+                    .progress
+                    .cursor
+                    .event_conflict_for_index(cursor_index)
+                    .to_conflict()
+                    .is_some()
+            {
+                return Err(SendError::PhaseInvariant);
+            }
+            return Ok(crate::endpoint::kernel::SendPreview::with_route_authority(
+                meta,
+                branch_meta.cursor_index,
+                super::SendRouteAuthority::none(),
+            ));
+        };
+        if meta.route_scope != choice.scope_id {
             return Err(SendError::PhaseInvariant);
         }
         if meta.route_arm.is_some_and(|arm| arm != choice.selected_arm) {
@@ -78,29 +106,42 @@ where
     }
 
     #[inline]
-    fn preview_dynamic_resolver_arm_for_scope(&self, scope_id: ScopeId) -> SendResult<Option<u8>> {
+    fn preview_dynamic_resolver_arm_for_scope(
+        &self,
+        scope_id: ScopeId,
+        target_label: u8,
+        target_payload: crate::eff::EventPayload,
+    ) -> SendResult<ControllerSendPreview> {
         let Some(resolver) = self.progress.cursor.route_scope_resolver(scope_id) else {
-            return Ok(None);
+            return Ok(ControllerSendPreview::Unresolved);
         };
-        let arm = self.resolve_dynamic_resolver_for_send_preview(resolver)?;
-        Ok(Some(arm.index()))
+        match self.resolve_dynamic_resolver_for_send_preview(
+            resolver,
+            target_label,
+            target_payload,
+        )? {
+            Some(arm) => Ok(ControllerSendPreview::Selected(arm.index())),
+            None => Ok(ControllerSendPreview::Unavailable),
+        }
     }
 
     #[inline]
     pub(in crate::endpoint::kernel::core) fn preview_controller_send_arm_for_scope(
         &self,
         scope_id: ScopeId,
-    ) -> SendResult<Option<u8>> {
+        target_label: u8,
+        target_payload: crate::eff::EventPayload,
+    ) -> SendResult<ControllerSendPreview> {
         if !self.is_route_controller(scope_id) {
-            return Ok(None);
+            return Ok(ControllerSendPreview::Unresolved);
         }
         if let Some(arm) = self.selected_live_arm_for_scope(scope_id) {
-            return Ok(Some(arm));
+            return Ok(ControllerSendPreview::Selected(arm));
         }
         if let Some(arm) = self.parked_preview_arm_for_scope(scope_id) {
-            return Ok(Some(arm));
+            return Ok(ControllerSendPreview::Selected(arm));
         }
-        self.preview_dynamic_resolver_arm_for_scope(scope_id)
+        self.preview_dynamic_resolver_arm_for_scope(scope_id, target_label, target_payload)
     }
 
     #[inline]

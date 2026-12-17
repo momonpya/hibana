@@ -43,6 +43,7 @@ impl RoleImageRef {
                 None => invalid_resident_descriptor(),
             };
             if !row.scope().same(scope)
+                || row.allows_empty() != self.program.source_roll_allows_empty(scope)
                 || row.event_row().start() != first
                 || row.event_row().end() != finish
             {

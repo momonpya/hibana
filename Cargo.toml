@@ -67,6 +67,18 @@ name = "affine_progression"
 path = "tests/affine_progression.rs"
 
 [[test]]
+name = "incoming_offer"
+path = "tests/incoming_offer.rs"
+
+[[test]]
+name = "passive_continuation"
+path = "tests/passive_continuation.rs"
+
+[[test]]
+name = "temporary_resolver_unavailable"
+path = "tests/temporary_resolver_unavailable.rs"
+
+[[test]]
 name = "nested_shared_contract"
 path = "tests/nested_shared_contract.rs"
 
@@ -77,6 +89,18 @@ path = "tests/enclosing_roll_parallel.rs"
 [[test]]
 name = "nested_parallel_reentry"
 path = "tests/nested_parallel_reentry.rs"
+
+[[test]]
+name = "nullable_disposal"
+path = "tests/nullable_disposal.rs"
+
+[[test]]
+name = "nullable_view_completion"
+path = "tests/nullable_view_completion.rs"
+
+[[test]]
+name = "nullable_arm_interval"
+path = "tests/nullable_arm_interval.rs"
 
 [[test]]
 name = "callsite_regression"
@@ -93,6 +117,10 @@ path = "tests/endpoint_initial_issuance.rs"
 [[test]]
 name = "conditional_owner_reentry"
 path = "tests/conditional_owner_reentry.rs"
+
+[[test]]
+name = "foreign_receiver_restoration"
+path = "tests/foreign_receiver_restoration.rs"
 
 [[test]]
 name = "cursor_send_recv_codec_demux"
@@ -308,3 +336,12 @@ path = "tests/tap_send_poll.rs"
 [[test]]
 name = "session_role_binding"
 path = "tests/session_role_binding.rs"
+
+# Match the ordinary CI test debug level, retaining source locations without
+# the full variable/type graph. Explicit profile environment settings win.
+[profile.test]
+debug = "line-tables-only"
+
+[[test]]
+name = "nullable_parallel_after_join"
+path = "tests/nullable_parallel_after_join.rs"

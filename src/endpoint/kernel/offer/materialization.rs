@@ -29,6 +29,88 @@ impl<'r, T> OperationKernel<'_, 'r, T>
 where
     T: Transport + 'r,
 {
+    /// Narrow an already resolved, admitted output preview. A real incoming
+    /// frame is never discarded or relabelled by output interest. The exact
+    /// original row and route evidence remain in the unmodified plan.
+    pub(super) fn offer_plan_matches_interest(
+        &self,
+        plan: &ResolvedOfferEvent<'r>,
+        mode: crate::endpoint::OfferMode,
+    ) -> bool {
+        if plan.branch.branch_meta.kind != BranchKind::ArmSend
+            || plan.branch.offered_frame.is_some()
+        {
+            return true;
+        }
+        let row = crate::invariant_some(
+            self.progress
+                .cursor
+                .event_row_at(plan.branch.branch_meta.cursor_index.as_usize()),
+        );
+        mode.allows_resolved_send(row.atom().label, row.atom().payload)
+    }
+
+    /// Publish an ordinary send using the exact original row and typed interest.
+    /// There is no frame, route choice, endpoint value, or committed progress
+    /// in this preview. The existing event admission remains necessary.
+    pub(super) fn prepare_ordinary_send(
+        &self,
+        index: crate::global::typestate::StateIndex,
+        mode: crate::endpoint::OfferMode,
+    ) -> RecvResult<Option<ResolvedOfferEvent<'r>>> {
+        let meta = self
+            .progress
+            .cursor
+            .try_send_meta_at(index.as_usize())
+            .ok_or(RecvError::PhaseInvariant)?;
+        let row = self
+            .progress
+            .cursor
+            .event_row_at(index.as_usize())
+            .ok_or(RecvError::PhaseInvariant)?;
+        if row.logical_role() != self.public_header.role()
+            || !self.permits_event(index.as_usize())
+            || !self.owns_lane(usize::from(meta.lane))
+            || meta.origin.is_session()
+            || !mode.allows_ordinary_send(meta.label, meta.payload_kind)
+            || !meta.route_scope.is_none()
+            || meta.route_arm.is_some()
+            || row.conflict().to_conflict().is_some()
+        {
+            return Err(RecvError::PhaseInvariant);
+        }
+        let mut previews = self.preview_queries();
+        let enabled =
+            match self.event_enabled(index.as_usize(), row.commit_meta(), &mut |scope, view| {
+                match view {
+                    EventArmView::Committed => self.selected_arm_for_scope(scope),
+                    // Match candidate discovery: a completed reentrant arm can
+                    // remain the committed prerequisite of an ordinary suffix.
+                    // Live previews keep priority; event and custody checks remain.
+                    EventArmView::Preview => previews(scope)
+                        .or_else(|| self.selected_arm_for_recv_event(row.conflict(), scope, view)),
+                }
+            }) {
+                Ok(enabled) => enabled,
+                Err(_) => return Ok(None),
+            };
+        Ok(Some(ResolvedOfferEvent {
+            branch: MaterializedRouteBranch {
+                offered_frame: None,
+                branch_meta: BranchMeta {
+                    lane_wire: meta.lane,
+                    cursor_index: index,
+                    eff_index: meta.eff_index,
+                    label: meta.label,
+                    frame_label: meta.frame_label,
+                    kind: BranchKind::ArmSend,
+                    choice: None,
+                },
+            },
+            enabled: Some(enabled),
+        }))
+    }
+
     /// Retain one exact, already enabled input without making a route choice.
     /// Transport acceptance can call user code, so admission is repeated after
     /// it returns; no readiness grant crosses that callback.

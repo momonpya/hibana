@@ -255,7 +255,7 @@ where
         else {
             return false;
         };
-        let image = build.image_ref(
+        let image = build.profile_image_ref(
             core::hint::black_box(&ProgramProjection::<Steps, CAPACITY>::PROGRAM_REF),
             ACTOR,
             core::hint::black_box(Self::FACTS),
@@ -503,4 +503,116 @@ fn profile_image_emission<const ACTOR: u8, Steps: ProgramShape, const CAPACITY: 
         }
     };
     emit()
+}
+
+// Proposed cfg(hibana_profile)-only readout. No validation predicate is changed.
+// Append to g/role_projection.rs after the shared-core HOLD is released.
+
+#[cfg(hibana_profile)]
+pub(super) fn profile_geometry<const ROLE: u8, Steps: ProgramShape, const CAPACITY: usize>(
+    view: u8,
+    observe: &mut dyn FnMut(super::profiling::GeometryRecord),
+) {
+    let read: fn(u8, &mut dyn FnMut(super::profiling::GeometryRecord)) = const {
+        with_actor!(RoleProjection::<ROLE, Steps, CAPACITY>::ACTOR, |ACTOR| {
+            profile_actor_geometry::<ROLE, ACTOR, Steps, CAPACITY>
+        })
+    };
+    read(view, observe);
+}
+
+#[cfg(hibana_profile)]
+fn profile_actor_geometry<
+    const ROLE: u8,
+    const ACTOR: u8,
+    Steps: ProgramShape,
+    const CAPACITY: usize,
+>(
+    view: u8,
+    observe: &mut dyn FnMut(super::profiling::GeometryRecord),
+) {
+    use super::profiling::GeometryRecord;
+    use crate::global::role_program::RoleLocalDirection;
+    let image = &ActorProjection::<ACTOR, Steps, CAPACITY>::BUILT_IMAGE_REF;
+    let program = image.program();
+    for index in 0..program.initial_actor_count() {
+        let (logical_role, actor) = program
+            .initial_actor_at(index)
+            .expect("validated source has the compiled initial binding");
+        observe(GeometryRecord::InitialActor {
+            logical_role,
+            actor,
+        });
+    }
+    observe(GeometryRecord::Actor {
+        requested_role: ROLE,
+        actor: ACTOR,
+        inspected_view: view,
+        local_rows: image.local_step_count(),
+    });
+    for marker in 0..program.source_scope_marker_count() {
+        let Some((start, split, end)) = program.source_parallel_at(marker) else {
+            continue;
+        };
+        let mut left_rows = 0;
+        let mut right_rows = 0;
+        for row in 0..image.local_step_count() {
+            if image.local_step_logical_role(row) != view {
+                continue;
+            }
+            let source = image.local_step_effect(row).dense_ordinal();
+            if (start..split).contains(&source) {
+                left_rows += 1;
+            }
+            if (split..end).contains(&source) {
+                right_rows += 1;
+            }
+        }
+        if left_rows + right_rows != 0 {
+            let left_mask_offset = image.parallel_borrow_mask(view, start, split);
+            let right_mask_offset = image.parallel_borrow_mask(view, split, end);
+            observe(GeometryRecord::Parallel {
+                marker,
+                start,
+                split,
+                end,
+                left_rows,
+                right_rows,
+                left_mask_offset,
+                right_mask_offset,
+            });
+            for (left, mask) in [(true, left_mask_offset), (false, right_mask_offset)] {
+                if let Some(mask) = mask {
+                    for lane in 0u8..=u8::MAX {
+                        if image.parallel_borrow_owns_lane(mask, usize::from(lane)) {
+                            observe(GeometryRecord::BorrowLane { marker, left, lane });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for row in 0..image.local_step_count() {
+        if image.local_step_logical_role(row) != view {
+            continue;
+        }
+        let source_event = image.local_step_effect(row).dense_ordinal();
+        let atom = program.event_atom_at(source_event);
+        let direction = match image.local_step_direction(row) {
+            RoleLocalDirection::Send => 0,
+            RoleLocalDirection::Recv => 1,
+            RoleLocalDirection::Local => 2,
+        };
+        observe(GeometryRecord::Operation {
+            local_row: row,
+            source_event,
+            from: atom.from,
+            to: atom.to,
+            label: atom.label,
+            direction,
+            lane: image
+                .local_step_lane(row)
+                .expect("validated row has its existing lane"),
+        });
+    }
 }

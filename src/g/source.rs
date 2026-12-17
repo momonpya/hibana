@@ -192,7 +192,12 @@ impl<const CAPACITY: usize> SourceLowering<CAPACITY> {
                 let start = self.eff.len();
                 let lane_span = self.emit(inner, ReentryMark::Reentrant);
                 let end = self.eff.len();
-                self.eff.push_roll_scope_mut(scope, start, end);
+                if node.roll_allows_empty() {
+                    self.eff
+                        .push_roll_scope_with_minimum_mut(scope, start, end, 0);
+                } else {
+                    self.eff.push_roll_scope_mut(scope, start, end);
+                }
                 lane_span
             }
         }
@@ -400,4 +405,77 @@ pub(crate) const fn checked_source_count(lhs: usize, rhs: usize, added: usize) -
         panic!("choreography source count overflow");
     };
     sum
+}
+
+// cfg(hibana_profile)-only diagnostic. Append to g/source.rs.
+#[cfg(hibana_profile)]
+pub(super) fn profile_reentry_inspection<Steps: ProgramShape, const CAPACITY: usize>()
+-> Option<super::profiling::ReentryInspection> {
+    match &SourceActors::<Steps, CAPACITY>::OWNERSHIP {
+        Ok(Some(ownership)) => ownership
+            .actors
+            .reentry_inspection(&Steps::SOURCE_NODE, ownership.facts),
+        Ok(None) => None,
+        Err(error) => super::diagnostic_message::panic_diagnostic(
+            super::ProjectionDiagnostic::from_ownership_error(*error),
+        ),
+    }
+}
+
+// Read-only cfg measurement; original source construction is unchanged.
+#[cfg(hibana_profile)]
+pub(super) fn profile_reentry_interval<Steps: ProgramShape, const CAPACITY: usize>(
+    index: usize,
+    count: usize,
+) -> bool {
+    SourceActors::<Steps, CAPACITY>::profile_one_reentry_interval(index, count)
+}
+
+#[cfg(hibana_profile)]
+pub(super) fn profile_reentry_key_cost<Steps: ProgramShape, const CAPACITY: usize>(
+    index: usize,
+    count: usize,
+    observe: &mut dyn FnMut(super::profiling::ReentryKeyCost),
+) -> bool {
+    SourceActors::<Steps, CAPACITY>::profile_key_cost(index, count, observe)
+}
+
+#[cfg(hibana_profile)]
+pub(super) fn profile_nullable_origin_cost<Steps: ProgramShape, const CAPACITY: usize>(
+    index: usize,
+    count: usize,
+    observe: &mut dyn FnMut(super::profiling::OriginCostRecord),
+) -> bool {
+    SourceActors::<Steps, CAPACITY>::profile_nullable_origin_cost(index, count, observe)
+}
+
+// Read-only cfg comparison; construction predicates remain original.
+#[cfg(hibana_profile)]
+pub(super) fn profile_key_partitions<Steps: ProgramShape, const CAPACITY: usize>()
+-> super::profiling::ReentryKeyPartitions {
+    SourceActors::<Steps, CAPACITY>::profile_key_partitions()
+}
+#[cfg(hibana_profile)]
+pub(super) fn profile_nonrepeating_index<Steps: ProgramShape, const CAPACITY: usize>()
+-> super::profiling::NonrepeatingIndex {
+    SourceActors::<Steps, CAPACITY>::profile_nonrepeating_index()
+}
+#[cfg(hibana_profile)]
+pub(super) fn profile_before_ancestors<Steps: ProgramShape, const CAPACITY: usize>()
+-> super::profiling::BeforeAncestors {
+    SourceActors::<Steps, CAPACITY>::profile_before_ancestors()
+}
+
+#[cfg(hibana_profile)]
+pub(super) fn profile_receiver_candidates<Steps: ProgramShape, const CAPACITY: usize>()
+-> super::profiling::ReceiverCandidates {
+    SourceActors::<Steps, CAPACITY>::profile_receiver_candidates()
+}
+
+// Observation only; the normal associated-constant obligations are unchanged.
+#[cfg(hibana_profile)]
+pub(super) fn profile_reentry_full_cost<Steps: ProgramShape, const CAPACITY: usize>(
+    observe: &mut dyn FnMut(super::profiling::ReentryFullCostEvent),
+) -> bool {
+    SourceActors::<Steps, CAPACITY>::profile_full_cost(observe)
 }

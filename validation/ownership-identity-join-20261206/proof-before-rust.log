@@ -1,0 +1,9 @@
+Lean (version 4.30.0, x86_64-unknown-linux-gnu, commit d024af099ca4bf2c86f649261ebf59565dc8c622, Release)
+'Hibana.OwnershipIdentityJoin.an_unchanged_arm_and_a_restoring_arm_have_one_owner' does not depend on any axioms
+'Hibana.OwnershipIdentityJoin.either_order_of_the_restoring_arm_has_one_owner' does not depend on any axioms
+'Hibana.OwnershipIdentityJoin.a_successful_identity_join_knows_the_exact_prefix_owner' depends on axioms: [propext]
+'Hibana.OwnershipIdentityJoin.identity_join_preserves_every_complete_source_path' depends on axioms: [propext]
+'Hibana.OwnershipIdentityJoin.an_unresolved_prefix_does_not_justify_the_join' does not depend on any axioms
+'Hibana.OwnershipIdentityJoin.different_entry_and_returned_owners_do_not_join' depends on axioms: [propext]
+'Hibana.OwnershipIdentityJoin.initial_atom_equality_preserves_the_complete_resource_key' does not depend on any axioms
+'Hibana.OwnershipIdentityJoin.a_prefix_retry_strictly_decreases_the_query_cut' does not depend on any axioms

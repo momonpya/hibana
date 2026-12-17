@@ -5,6 +5,113 @@ mod receive_causality;
 mod reentry_knowledge;
 
 #[test]
+fn nullable_programs_use_the_same_public_projection_boundary() {
+    use crate::runtime::{program::project, tap};
+    let positive = g::send::<0, 1, g::Msg<1, ()>>().roll();
+    let positive_sender = project::<0>(&positive);
+    let _positive_receiver = project::<1>(&positive);
+    let nullable = positive.allow_empty();
+    let nullable_sender = project::<0>(&nullable);
+    let _nullable_receiver = project::<1>(&nullable);
+    let snapshots = [&positive_sender, &nullable_sender]
+        .map(|program| tap::projected(program).collect::<std::vec::Vec<_>>());
+    let messages = snapshots.each_ref().map(|snapshot| {
+        snapshot
+            .iter()
+            .filter(|row| row.id() == tap::PROJECTED_SOURCE)
+            .map(|&row| <[u8; 16]>::from(row))
+            .collect::<std::vec::Vec<_>>()
+    });
+    assert_eq!(messages[0].len(), 1);
+    assert_eq!(messages[0], messages[1]);
+    let scopes = snapshots.each_ref().map(|snapshot| {
+        snapshot
+            .iter()
+            .filter(|row| row.id() == tap::PROJECTED_SCOPE)
+            .map(|row| (row.causal_key(), row.arg0(), row.arg1()))
+            .collect::<std::vec::Vec<_>>()
+    });
+    assert_eq!(scopes[0].len(), 2);
+    assert_eq!(scopes[1].len(), 2);
+    for (positive, nullable) in scopes[0].iter().zip(&scopes[1]) {
+        assert_eq!((positive.0, positive.1), (nullable.0, nullable.1));
+        assert_eq!(positive.2 & 8, 0);
+        assert_eq!(nullable.2, positive.2 | 8);
+    }
+}
+
+#[test]
+fn nullable_public_sources_still_require_restored_owned_roles() {
+    type Grant = g::Msg<19, Endpoint<'static, 9>>;
+    let invalid = g::send::<0, 1, Grant>().roll().allow_empty();
+    let diagnostic = g::diagnose(&invalid).expect("nullable visits keep the ownership invariant");
+    assert_eq!(diagnostic.problem, g::ProjectionProblem::RollChangesOwner);
+    assert_eq!(diagnostic.role, Some(9));
+}
+
+#[test]
+fn nullable_source_keeps_original_messages_resources_and_scope_identities() {
+    type Grant = g::Msg<19, Endpoint<'static, 9>>;
+    type Request = g::Msg<20, u32>;
+    type Body = g::Seq<g::Send<0, 1, Grant>, g::Seq<g::Send<9, 2, Request>, g::Send<1, 0, Grant>>>;
+    type Positive = g::Roll<Body>;
+    type Nullable = g::Roll<Body, 0>;
+    type Nested = g::Roll<Nullable>;
+
+    let positive = &Positive::SOURCE_NODE;
+    let nullable = &Nullable::SOURCE_NODE;
+    assert!(!positive.has_nullable_roll());
+    assert!(nullable.has_nullable_roll());
+    assert!(nullable.roll_allows_empty());
+    assert!(Nested::SOURCE_NODE.has_nullable_roll());
+    assert!(!Nested::SOURCE_NODE.roll_allows_empty());
+    assert_eq!(validate(positive), Ok(()));
+    assert_eq!(validate(nullable), Ok(()));
+    assert_eq!(positive.event_count(), nullable.event_count());
+    for event in 0..positive.event_count() {
+        assert_eq!(positive.message_at(event), nullable.message_at(event));
+    }
+    let resource = tree::EndpointKey {
+        component: 0,
+        role: 9,
+    };
+    assert_eq!(
+        nullable.first_transfer(resource),
+        positive.first_transfer(resource)
+    );
+    assert!(nullable.transfers(resource));
+    // Compare immutable source emission. Actual runtime operations remain
+    // separately covered by the Endpoint tests through public projection.
+    let positive = super::ProgramSourceData::<8>::emit::<Positive>();
+    let nullable = super::ProgramSourceData::<8>::emit::<Nullable>();
+    assert_eq!(positive.len(), nullable.len());
+    for event in 0..positive.len() {
+        assert_eq!(positive.atom_at(event), nullable.atom_at(event));
+    }
+    let p = positive.scope_markers();
+    let n = nullable.scope_markers();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p.len(), n.len());
+    for marker in 0..p.len() {
+        let (p, n) = (p.at(marker), n.at(marker));
+        assert_eq!(p.scope_id, n.scope_id);
+        assert_eq!(p.offset(), n.offset());
+        assert_eq!(p.segment_end(), n.segment_end());
+        assert_eq!(p.event, n.event);
+        assert_eq!(p.reentry, n.reentry);
+        assert!(!p.roll_allows_empty());
+        assert!(n.roll_allows_empty());
+    }
+}
+
+#[test]
+#[should_panic(expected = "roll minimum must be zero or one")]
+fn an_unsupported_roll_minimum_cannot_be_encoded() {
+    let body = &<g::Send<0, 1, g::Msg<1, ()>>>::SOURCE_NODE;
+    let _ = tree::Source::roll_with_minimum(body, 2);
+}
+
+#[test]
 fn source_role_indexes_preserve_components_across_every_role() {
     use tree::{EndpointKey, Message, Payload, Source};
     for role in 0..=u8::MAX {

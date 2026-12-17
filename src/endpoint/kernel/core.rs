@@ -347,6 +347,7 @@ mod public_operation;
 mod scope_evidence_logic;
 
 mod decision_resolver;
+mod nullable;
 mod owned;
 mod public_types;
 mod retirement;
@@ -358,6 +359,7 @@ mod send_preview_authority;
 mod send_route_authority;
 #[cfg(kani)]
 mod send_wait_kani;
+pub(in crate::endpoint::kernel) mod source_queries;
 
 pub(crate) use super::decision_state::{
     PreparedRouteCommitRows, SelectedRouteCommitRow, SelectedRouteCommitRowsRef,
@@ -375,11 +377,30 @@ impl<'r, T> OperationKernel<'_, 'r, T>
 where
     T: Transport + 'r,
 {
-    /// Resolver authority belongs to the issued logical view, even when its
-    /// cursor is shared with other views at the same physical actor.
+    /// The issued logical view must be an actual first-visible source head.
+    /// The seal equates the heads' complete owner expressions, and this cut
+    /// must already select this actor before consulting a fresh callback.
+    /// Operation issuance, leases, region and lane admission remain separate.
     pub(in crate::endpoint::kernel) fn is_route_controller(&self, scope: ScopeId) -> bool {
-        self.progress.cursor.contains_route_controller(scope)
-            && self.context.program.route_controller_role(scope) == self.public_header.role()
+        if !self.progress.cursor.contains_route_controller(scope) {
+            return false;
+        }
+        let Some(head) = self
+            .context
+            .program
+            .source_route_controller_head(scope, self.public_header.role())
+        else {
+            return false;
+        };
+        match self.context.program.actor_binding_at(head) {
+            Some([owner, _]) => {
+                self.context
+                    .program
+                    .selected_actor(owner, &mut |known| self.selected_arm_for_scope(known))
+                    == Some(self.progress.cursor.role())
+            }
+            None => self.public_header.role() == self.progress.cursor.role(),
+        }
     }
 
     fn projection_complete(&self) -> bool {
@@ -394,6 +415,7 @@ where
             self.region.bounds(),
             self.region.is_whole(),
             &mut |scope| self.selected_arm_for_scope(scope),
+            &mut |event| self.nullable_quiet_event_is_retired(event),
         )
     }
 
@@ -535,6 +557,13 @@ where
         self.retire_transport_handles();
         for guard in self.io.guards.iter_mut() {
             if let Some(g) = guard.take() {
+                // A disposal certificate can enable another view of this actor.
+                // Record before a guard-drop callback can unwind; the outer
+                // access guard flushes after cleanup and lease release.
+                self.context.session.rendezvous().request_endpoint_wake(
+                    self.context.public_slot,
+                    self.context.public_generation.get(),
+                );
                 drop(g);
             }
         }

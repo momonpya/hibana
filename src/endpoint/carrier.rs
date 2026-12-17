@@ -275,6 +275,11 @@ pub(crate) struct SendAcquisition<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct EndpointOps {
+    pub(crate) preview_payload: unsafe fn(
+        ptr: NonNull<()>,
+        effect: crate::eff::EffIndex,
+        label: u8,
+    ) -> Option<crate::eff::EventPayload>,
     pub(crate) split_parallel: unsafe fn(
         NonNull<()>,
         OperationHandle,
@@ -309,8 +314,9 @@ pub(crate) struct EndpointOps {
     pub(crate) poll_offer: unsafe fn(
         ptr: NonNull<()>,
         handle: OperationHandle,
+        mode: super::OfferMode,
         cx: &mut Context<'_>,
-        out: *mut Poll<crate::endpoint::RecvResult<u8>>,
+        out: *mut Poll<crate::endpoint::RecvResult<super::public_types::PreviewMessage>>,
     ),
     pub(crate) poll_branch_recv: for<'a, 'cx> unsafe fn(BranchRecvPollRequest<'a, 'cx>),
     pub(crate) poll_send_admission:
@@ -410,7 +416,9 @@ where
     {
         // SAFETY: the caller supplies this live handle and the identity publication
         // does not run any external callback.
-        unsafe { Self::with_public_endpoint_mut_publish(ptr, handle, missing, f, |value| value) }
+        unsafe {
+            Self::with_public_endpoint_mut_publish(ptr, handle, missing, f, |value| (value, false))
+        }
     }
 
     unsafe fn with_public_endpoint_mut_publish<'r, R, P>(
@@ -418,7 +426,7 @@ where
         handle: OperationHandle,
         missing: R,
         f: impl FnOnce(&mut crate::endpoint::kernel::OperationKernel<'_, 'r, T>) -> R,
-        publish: impl FnOnce(R) -> P,
+        publish: impl FnOnce(R) -> (P, bool),
     ) -> P
     where
         'cfg: 'r,
@@ -428,11 +436,19 @@ where
             // generation, and validated role preflight as direct raw endpoint projection.
             Self::resident_actor_from_header::<'r>(ptr, handle.endpoint)
         }) else {
-            return publish(missing);
+            return publish(missing).0;
         };
-        let Some(mut operation_lease) = actor.context.try_operation_lease() else {
-            return publish(missing);
+        let Some(operation_lease) = actor.context.try_operation_lease() else {
+            let (published, completed) = publish(missing);
+            if completed {
+                actor.context.session.rendezvous().request_endpoint_wake(
+                    actor.context.public_slot,
+                    actor.context.public_generation.get(),
+                );
+            }
+            return published;
         };
+        let mut access = lifecycle::PublicActorAccess::new(actor, operation_lease);
         // Read the narrow header, then recover the whole view from its actor's
         // original allocation pointer. A header reborrow grants no provenance
         // for expanding that pointer over the surrounding I/O record.
@@ -441,54 +457,19 @@ where
         if core::ptr::from_ref(&view.public_header).cast::<()>() != ptr.as_ptr().cast_const() {
             crate::invariant();
         }
-        let result = actor.with_kernel(&mut operation_lease, view, handle.region, |kernel| {
+        let result = actor.with_kernel(access.lease(), view, handle.region, |kernel| {
             kernel.held = handle.held;
             f(kernel)
         });
-        let published = publish(result);
-        if !actor.drain_retirements() || actor.context.live_views.get() == 0 {
-            crate::invariant();
-        }
-        let fault = actor.context.session.cluster().session_fault(
-            actor.context.public_rv,
-            actor.context.public_slot,
-            actor.context.public_generation.get(),
-            actor.context.sid,
-        );
-        let notify =
-            T::NOTIFY_RECV_RESOLUTION.then(|| actor.context.session.rendezvous().transport());
-        drop(operation_lease);
-        if fault.is_some() {
-            // SAFETY: no kernel borrow or operation lease spans arbitrary
-            // wake callbacks, including a fault discovered after a Pending poll.
-            unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
-        }
-        if let Some(transport) = notify {
-            transport.wake_resolved_receivers();
-        }
+        let (published, completed) = publish(result);
+        access.completed(completed);
+        drop(access);
         published
-    }
-
-    /// A successful communication commit can enable another logical view.
-    /// No kernel borrow or actor operation lease may span a wake callback.
-    unsafe fn wake_public_actor_waiters(ptr: NonNull<()>, handle: EndpointHandle) {
-        let (rv, lease_slot, generation) = {
-            // SAFETY: the caller retains the carrier Endpoint across this
-            // callback; generation preflight excludes a retired view.
-            let Some(actor) = (unsafe { Self::resident_actor_from_header(ptr, handle) }) else {
-                return;
-            };
-            (
-                actor.context.session.rendezvous(),
-                actor.context.public_slot,
-                actor.context.public_generation.get(),
-            )
-        };
-        rv.wake_actor_endpoint_waiters(lease_slot, generation, None);
     }
 
     pub(crate) const fn endpoint_ops() -> EndpointOps {
         EndpointOps {
+            preview_payload: Self::preview_payload_public_endpoint,
             split_parallel: Self::split_parallel_raw,
             drop_parallel: Self::drop_parallel_raw,
             drop_endpoint: Self::drop_public_endpoint_raw,

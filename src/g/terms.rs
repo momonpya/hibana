@@ -81,11 +81,15 @@ where
     );
 }
 
-impl<Inner> ProgramShape for Roll<Inner>
+impl<Inner, const MIN: u8> ProgramShape for Roll<Inner, MIN>
 where
     Inner: ProgramShape,
 {
-    const SOURCE_NODE: ProgramSourceNode = ProgramSourceNode::roll(&Inner::SOURCE_NODE);
+    const SOURCE_NODE: ProgramSourceNode = if MIN == 1 {
+        ProgramSourceNode::roll(&Inner::SOURCE_NODE)
+    } else {
+        ProgramSourceNode::roll_with_minimum(&Inner::SOURCE_NODE, MIN)
+    };
     const EVENT_COUNT: usize = Inner::EVENT_COUNT;
     const SCOPE_MARKER_COUNT: usize = checked_source_count(Inner::SCOPE_MARKER_COUNT, 0, 2);
     const RESOLVER_MARKER_COUNT: usize = Inner::RESOLVER_MARKER_COUNT;

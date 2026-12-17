@@ -1,0 +1,66 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index efaf798..d67ad60 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -50,6 +50,7 @@ name = "hibana-runtime"
+ version = "0.1.0"
+ dependencies = [
+  "hibana-runtime-macros",
++ "libc",
+ ]
+ 
+ [[package]]
+diff --git a/proofs/lean/Hibana.lean b/proofs/lean/Hibana.lean
+index 6335cbd..1e15f8b 100644
+--- a/proofs/lean/Hibana.lean
++++ b/proofs/lean/Hibana.lean
+@@ -6,3 +6,5 @@ import Hibana.OfferDelegation
+ import Hibana.PeerCodecAgreement
+ import Hibana.PhysicalProtocolFamily
+ import Hibana.QualifiedProduction
++import Hibana.ReentryDemandPruning
++import Hibana.OwnershipIdentityJoin
+diff --git a/src/g/source/ownership/queries.rs b/src/g/source/ownership/queries.rs
+index 0f03c1b..01a7846 100644
+--- a/src/g/source/ownership/queries.rs
++++ b/src/g/source/ownership/queries.rs
+@@ -7,6 +7,10 @@ use super::{ActorPair, EndpointKey, Payload, Source};
+ #[path = "queries/kani.rs"]
+ mod kani;
+ 
++#[cfg(all(test, hibana_repo_tests))]
++#[path = "queries/tests.rs"]
++mod tests;
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Scope {
+     pub start: u16,
+@@ -335,6 +339,28 @@ impl<'a> Query<'a> {
+                         if matches!((left, right), (Value::Unchanged, Value::Unchanged)) {
+                             return Value::Unchanged;
+                         }
++                        // A route may restore its entry owner in one arm and
++                        // leave it unchanged in the other. Query only that
++                        // earlier cut; a known equal atom proves both arms.
++                        // An unresolved or different entry keeps this choice.
++                        let restored = match (left, right) {
++                            (Value::Unchanged, returned) | (returned, Value::Unchanged) => {
++                                self.known_atom(returned)
++                            }
++                            _ => None,
++                        };
++                        if let Some(returned) = restored
++                            && let Evaluation::Atom(entry) = self.delegated_owner(
++                                At {
++                                    key: at.key,
++                                    cut: start,
++                                },
++                                context,
++                            )
++                            && Self::same_atom(entry, returned)
++                        {
++                            return Value::Atom(returned);
++                        }
+                         match (self.known_atom(left), self.known_atom(right)) {
+                             (Some(left), Some(right)) if Self::same_atom(left, right) => {
+                                 Value::Atom(left)

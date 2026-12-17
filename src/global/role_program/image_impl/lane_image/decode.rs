@@ -1,4 +1,6 @@
-use super::super::super::{LANE_DOMAIN_SIZE, PackedLaneRange, RouteArmLaneStepRow};
+use super::super::super::{
+    LANE_DOMAIN_SIZE, PackedLaneRange, PackedRollScopeRow, RouteArmLaneStepRow,
+};
 use crate::global::{
     const_dsl::{ScopeId, ScopeKind},
     typestate::{LocalConflict, PackedEventConflict},
@@ -18,12 +20,14 @@ pub(in crate::global::role_program::image_impl) const fn decode_resident_route_s
 }
 
 pub(in crate::global::role_program::image_impl) const fn decode_resident_roll_scope(
-    raw_ordinal: u16,
+    raw_ordinal_and_minimum: u16,
 ) -> Option<ScopeId> {
-    if raw_ordinal >= ScopeId::LOCAL_CAPACITY {
+    if !PackedRollScopeRow::valid_scope_raw(raw_ordinal_and_minimum) {
         return None;
     }
-    Some(ScopeId::roll_scope(raw_ordinal))
+    Some(ScopeId::roll_scope(
+        raw_ordinal_and_minimum & (ScopeId::LOCAL_CAPACITY - 1),
+    ))
 }
 
 #[cfg(any(kani, all(test, hibana_repo_tests)))]

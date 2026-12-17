@@ -11,6 +11,7 @@ use super::metadata::{
 };
 use crate::global::{
     compiled::images::CompiledProgramRef,
+    const_dsl::ScopeId,
     typestate::{LocalAction, LocalDependency, LocalNode, PackedEventConflict},
 };
 
@@ -18,6 +19,7 @@ mod entry_resources;
 pub(super) use entry_resources::source_terminal_transfers;
 mod operation_index;
 mod parallel_masks;
+mod positive_entry;
 mod route_topology;
 mod steps;
 #[cfg(all(test, hibana_repo_tests))]
@@ -200,6 +202,7 @@ impl RoleImageRef {
             self.lookup_indexes |= PARALLEL_REENTRY_INDEX;
         }
         self.validate_route_topology(&rows);
+        self.validate_positive_entry_certificates();
     }
 
     #[inline(always)]
@@ -357,6 +360,43 @@ impl RoleImageRef {
     #[inline(always)]
     pub(crate) const fn roll_scope_row(&self, slot: usize) -> Option<PackedRollScopeRow> {
         self.lanes().roll_scope_row(slot)
+    }
+
+    /// A key-only read from the constructor-validated immutable roll column.
+    /// Raw RoleLaneImage readers retain their full descriptor rejection.
+    #[inline(always)]
+    pub(crate) const fn roll_scope_ordinal(&self, slot: usize) -> Option<u16> {
+        let column = self.columns.roll_scopes;
+        if slot >= column.len as usize {
+            return None;
+        }
+        let offset = column.offset as usize + slot * super::super::ROLE_IMAGE_ROLL_SCOPE_STRIDE;
+        let bytes = self.blob.as_slice();
+        let raw = bytes[offset] as u16 | ((bytes[offset + 1] as u16) << 8);
+        Some(raw & (crate::global::const_dsl::ScopeId::LOCAL_CAPACITY - 1))
+    }
+
+    /// Read only the scope, minimum and end of a constructor-checked row.
+    /// Raw readers and both constructors retain the full row validation.
+    #[inline(always)]
+    pub(crate) const fn roll_scope_minimum_by_slot(
+        &self,
+        slot: usize,
+    ) -> Option<(ScopeId, bool, usize)> {
+        let column = self.columns.roll_scopes;
+        if slot >= column.len as usize {
+            return None;
+        }
+        let offset = column.offset as usize + slot * super::super::ROLE_IMAGE_ROLL_SCOPE_STRIDE;
+        let bytes = self.blob.as_slice();
+        let raw = bytes[offset] as u16 | ((bytes[offset + 1] as u16) << 8);
+        let len = (bytes[offset + 2] as u16 | ((bytes[offset + 3] as u16) << 8)) as usize;
+        let start = (bytes[offset + 4] as u16 | ((bytes[offset + 5] as u16) << 8)) as usize;
+        Some((
+            ScopeId::roll_scope(raw & (ScopeId::LOCAL_CAPACITY - 1)),
+            raw & ScopeId::LOCAL_CAPACITY != 0,
+            start + len,
+        ))
     }
 
     pub(crate) const fn roll_entry_range(&self, slot: usize) -> PackedLaneRange {
@@ -543,5 +583,145 @@ impl RoleImageRef {
             lane,
             self.footprint().logical_lane_count,
         )
+    }
+}
+
+// Diagnostic-only timed copy; production constructor above is byte-preserved.
+#[cfg(all(hibana_profile, any(unix, windows)))]
+impl RoleImageRef {
+    pub(crate) fn profile_new<const N: usize>(
+        program: &'static crate::global::compiled::images::CompiledProgramRef,
+        role: u8,
+        facts: RuntimeRoleFacts,
+        columns: &'static RoleImageColumns,
+        bytes: &'static [u8; N],
+    ) -> Self {
+        extern crate std;
+        let mut last = std::time::Instant::now();
+        let mut lap = |phase: &str| {
+            std::eprintln!(
+                "IMAGE129 role={} phase={} ns={}",
+                role,
+                phase,
+                last.elapsed().as_nanos()
+            );
+            last = std::time::Instant::now();
+        };
+        columns.validate_blob_bound();
+        let blob = BlobPtr::from_array(bytes, columns.blob_len());
+        let footprint = facts.footprint();
+        let active_lane_row = facts.active_lane_row();
+        let metadata = match derive_active_lane_metadata(bytes, columns.lane_bits, active_lane_row)
+        {
+            Some(metadata) => metadata,
+            None => invalid_resident_descriptor(),
+        };
+        if !route_index_is_coherent(bytes, *columns) {
+            invalid_resident_descriptor();
+        }
+        if !passive_parent_rows_are_coherent(bytes, *columns) {
+            invalid_resident_descriptor();
+        }
+        let mut image = Self {
+            program,
+            role,
+            facts,
+            columns,
+            blob,
+            first_active_lane: metadata.first_active_lane,
+            route_index_start: columns.route_index().start as u32,
+            lookup_indexes: 0,
+        };
+        if metadata.active_lane_count != footprint.active_lane_count
+            || metadata.logical_lane_count != footprint.logical_lane_count
+            || metadata.logical_lane_count != footprint.endpoint_lane_slot_count
+        {
+            invalid_resident_descriptor();
+        }
+        if !lane_columns_are_coherent(bytes, *columns, active_lane_row, footprint) {
+            invalid_resident_descriptor();
+        }
+        if !roll_scope_columns_are_coherent(bytes, columns.roll_scopes, footprint.local_step_count)
+        {
+            invalid_resident_descriptor();
+        }
+        if !route_commit_capacity_is_exact(
+            bytes,
+            columns.route_commit_ranges,
+            columns.route_commit_rows.len as usize,
+            footprint.max_route_commit_count,
+        ) {
+            invalid_resident_descriptor();
+        }
+        lap("metadata");
+        image.validate_resident_arity();
+        lap("arity");
+        let count = image.local_step_count();
+        if count <= 32 {
+            image.profile_validate_resident_data::<32>();
+        } else if count <= 128 {
+            image.profile_validate_resident_data::<128>();
+        } else if count <= 512 {
+            image.profile_validate_resident_data::<512>();
+        } else if count <= 2048 {
+            image.profile_validate_resident_data::<2048>();
+        } else {
+            image.profile_validate_resident_data::<{ u16::MAX as usize / super::super::ROLE_IMAGE_EVENT_STRIDE }>();
+        }
+        lap("resident_total");
+        if image.columns.roll_scopes.len != 0 {
+            image.lookup_indexes |= REENTRY_INDEX;
+            let mut slot = 0;
+            while slot < image.columns.roll_scopes.len as usize {
+                let Some(row) = image.roll_scope_row(slot) else {
+                    invalid_resident_descriptor();
+                };
+                if row.retirement().is_some() {
+                    image.lookup_indexes |= ROLL_RETIREMENT_INDEX;
+                    break;
+                }
+                slot += 1;
+            }
+        } else {
+            let mut slot = 0;
+            while slot < image.columns.route_scopes.len as usize {
+                if image.lanes().route_scope_reentry_by_slot(slot) {
+                    image.lookup_indexes |= REENTRY_INDEX;
+                    break;
+                }
+                slot += 1;
+            }
+        }
+        lap("lookup_indexes");
+        image
+    }
+
+    fn profile_validate_resident_data<const E: usize>(&mut self) {
+        let role = self.role;
+        extern crate std;
+        let mut last = std::time::Instant::now();
+        let mut lap = |phase: &str| {
+            std::eprintln!(
+                "IMAGE129 role={} phase={} ns={}",
+                role,
+                phase,
+                last.elapsed().as_nanos()
+            );
+            last = std::time::Instant::now();
+        };
+        let rows = validation::ValidationRows::<E>::new(self);
+        lap("actor_rows");
+        self.profile_validate_resident_events(&rows);
+        lap("events");
+        self.validate_route_commit_chains();
+        lap("route_commit_chains");
+        if self.validate_parallel_borrow_masks(&rows) {
+            self.lookup_indexes |= PARALLEL_REENTRY_INDEX;
+        }
+        lap("parallel_masks");
+        self.validate_route_topology(&rows);
+        lap("route_topology");
+        self.validate_positive_entry_certificates();
+        lap("positive_entry");
     }
 }

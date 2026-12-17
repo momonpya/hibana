@@ -72,13 +72,13 @@ fn check_static_marker(output: &str) -> AuditResult<()> {
         .split_ascii_whitespace()
         .collect();
     require(
-        fields.len() == 4,
+        fields.len() == 5,
         "Lean proof gate malformed static theorem totals",
     )?;
-    let mut counts = [0usize; 4];
+    let mut counts = [0usize; 5];
     for ((count, key), field) in counts
         .iter_mut()
-        .zip(["theorems", "both", "propext", "free"])
+        .zip(["theorems", "both", "propext", "free", "quot"])
         .zip(fields)
     {
         let prefix = format!("{key}=");
@@ -100,6 +100,7 @@ fn check_static_marker(output: &str) -> AuditResult<()> {
     let covered = counts[1]
         .checked_add(counts[2])
         .and_then(|value| value.checked_add(counts[3]))
+        .and_then(|value| value.checked_add(counts[4]))
         .ok_or("Lean proof gate static theorem total overflow")?;
     require(
         counts[0] > 0 && counts[0] == covered,
@@ -190,33 +191,37 @@ mod tests {
     #[test]
     fn static_marker_uses_the_audited_totals() {
         for counts in [
-            "theorems=13 both=5 propext=5 free=3",
-            "theorems=993 both=588 propext=293 free=112",
+            "theorems=13 both=5 propext=5 free=3 quot=0",
+            "theorems=993 both=588 propext=293 free=112 quot=0",
+            "theorems=1873 both=1109 propext=560 free=202 quot=2",
         ] {
             assert!(check_markers("static", &format!("{STATIC_PREFIX}{counts}\n")).is_ok());
         }
     }
     #[test]
     fn static_marker_rejects_missing_malformed_duplicate_and_inconsistent_totals() {
-        let valid = format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=3\n");
+        let valid = format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=3 quot=0\n");
         for output in [
             String::new(),
             STATIC_PREFIX.to_owned(),
-            format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=2\n"),
-            format!("{STATIC_PREFIX}theorems=0 both=0 propext=0 free=0\n"),
-            format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=3 extra=1\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=3\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=3 quot=1\n"),
+            format!("{STATIC_PREFIX}theorems=15 both=5 propext=5 free=3 quot=02\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=2 quot=0\n"),
+            format!("{STATIC_PREFIX}theorems=0 both=0 propext=0 free=0 quot=0\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=5 propext=5 free=3 quot=0 extra=1\n"),
             format!("{STATIC_PREFIX}theorems=13 both=5 propext=5\n"),
-            format!("{STATIC_PREFIX}theorems=13 both=5 free=3 propext=5\n"),
-            format!("{STATIC_PREFIX}theorems=13 both=05 propext=5 free=3\n"),
-            format!("{STATIC_PREFIX}theorems=13 both=+5 propext=5 free=3\n"),
-            format!("{STATIC_PREFIX}theorems=13 both=-5 propext=5 free=3\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=5 free=3 quot=0 propext=5\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=05 propext=5 free=3 quot=0\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=+5 propext=5 free=3 quot=0\n"),
+            format!("{STATIC_PREFIX}theorems=13 both=-5 propext=5 free=3 quot=0\n"),
             format!(
-                "{STATIC_PREFIX}theorems={} both={} propext=1 free=0\n",
+                "{STATIC_PREFIX}theorems={} both={} propext=1 free=0 quot=0\n",
                 usize::MAX,
                 usize::MAX
             ),
             format!(
-                "{STATIC_PREFIX}theorems={}0 both=5 propext=5 free=3\n",
+                "{STATIC_PREFIX}theorems={}0 both=5 propext=5 free=3 quot=0\n",
                 usize::MAX
             ),
             format!("{valid}{valid}"),

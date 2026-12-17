@@ -2,6 +2,7 @@
 //! Construction checks references and issuance rows once. These tables do not
 //! authorize an operation independently of actor-local progress.
 use super::CompiledProgramRef;
+mod passive_continuation;
 use crate::{
     eff::EventPayload,
     global::{
@@ -120,6 +121,70 @@ impl CompiledProgramRef {
             None => crate::invariant(),
         };
         Some((scope, self.read_u16_at(at), self.byte_at(at + 4)))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn source_has_nullable_roll(&self) -> bool {
+        self.has_nullable_roll
+    }
+
+    pub(super) const fn scan_source_has_nullable_roll(&self) -> bool {
+        let count = self.source_scope_marker_count();
+        let markers = self.columns.scope_markers_for(count);
+        // compact() checked every marker scope before publishing this image.
+        // This query needs only the original tag bit; MarkerQueryHoist proves
+        // equivalence to the decoded scan under that constructor invariant.
+        let mut marker = 0;
+        while marker < count {
+            let at = markers.offset as usize + marker * PROGRAM_IMAGE_SCOPE_MARKER_STRIDE;
+            if self.byte_at(at + 4) & 8 != 0 {
+                return true;
+            }
+            marker += 1;
+        }
+        false
+    }
+
+    pub(crate) const fn source_roll_allows_empty(&self, scope: ScopeId) -> bool {
+        if !matches!(scope.kind(), Some(ScopeKind::Roll)) {
+            return false;
+        }
+        let count = self.source_scope_marker_count();
+        let markers = self.columns.scope_markers_for(count);
+        let raw_scope = scope.raw();
+        // A checked real start names the original full-scope enter. Marker
+        // positions need not be globally sorted: a missed positive lookup
+        // keeps the complete scan below. Sentinel starts may repeat.
+        if let Some((first, _, _)) = self.source_scope_bounds(scope)
+            && first != u16::MAX as usize
+        {
+            let range = self.source_markers_at(first);
+            let mut marker = range.start;
+            while marker < range.end {
+                let at = markers.offset as usize + marker * PROGRAM_IMAGE_SCOPE_MARKER_STRIDE;
+                if self.read_u16_at(at + 2) == raw_scope {
+                    let tag = self.byte_at(at + 4);
+                    if tag & 3 == 0 {
+                        return tag & 8 != 0;
+                    }
+                }
+                marker += 1;
+            }
+        }
+        // The immutable constructor checked every raw scope. Keep the first
+        // matching enter and its exact bit, without decoding unrelated rows.
+        let mut marker = 0;
+        while marker < count {
+            let at = markers.offset as usize + marker * PROGRAM_IMAGE_SCOPE_MARKER_STRIDE;
+            if self.read_u16_at(at + 2) == raw_scope {
+                let tag = self.byte_at(at + 4);
+                if tag & 3 == 0 {
+                    return tag & 8 != 0;
+                }
+            }
+            marker += 1;
+        }
+        crate::invariant()
     }
 
     pub(crate) const fn source_parallel_at(&self, marker: usize) -> Option<(usize, usize, usize)> {
@@ -243,6 +308,63 @@ impl CompiledProgramRef {
         } else {
             None
         }
+    }
+
+    /// Route requirements read from the final immutable source index.
+    /// The constructor's kind writes give the same Route keys as the marker
+    /// table (RouteSlotSupport). Visit each indexed key once when that walk
+    /// is no longer than the marker table; sparse ordinals keep the old walk.
+    pub(crate) fn source_routes_for_event(
+        &self,
+        event: usize,
+    ) -> impl Iterator<Item = (ScopeId, u8)> + '_ {
+        let markers = self.source_scope_marker_count();
+        let scopes = self.source_scope_count();
+        let indexed = scopes <= markers;
+        let count = if indexed { scopes } else { markers };
+        (0..count).filter_map(move |row| {
+            let scope = if indexed {
+                ScopeId::route(row as u16)
+            } else {
+                self.source_marker_at(row)?.0
+            };
+            self.source_route_arm_for_event(scope, event)
+                .map(|arm| (scope, arm))
+        })
+    }
+
+    /// A first source occurrence has no sequential predecessor in this
+    /// subtree. Separating route/par siblings are skipped as whole ranges by
+    /// the checked immutable source-order index, including nested prefixes.
+    pub(crate) const fn source_event_is_head(&self, start: usize, event: usize) -> bool {
+        if start > event || event >= self.columns.atom_count() {
+            return false;
+        }
+        let mut upper = event;
+        while start < upper {
+            let before = upper - 1;
+            match self.source_predecessor_cut(before, event) {
+                None => return false,
+                Some(cut) if cut <= before => upper = cut,
+                Some(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Exact first-visible sender membership, never all participants or all
+    /// views co-resident in an actor. The returned event carries the sealed
+    /// common owner reference; sequential suffixes cannot grant authority.
+    pub(crate) fn source_route_controller_head(&self, scope: ScopeId, view: u8) -> Option<usize> {
+        let (start, split, stop) = self.source_route_bounds(scope)?;
+        for (first, last) in [(start, split), (split, stop)] {
+            for event in first..last {
+                if self.event_roles(event).0 == view && self.source_event_is_head(first, event) {
+                    return Some(event);
+                }
+            }
+        }
+        None
     }
 
     /// Arm of an enclosing route containing a complete descendant route.
@@ -400,6 +522,16 @@ impl CompiledProgramRef {
             return u16::MAX;
         }
         self.source_order_u16(offset + event * 2)
+    }
+
+    /// The sole enclosing repetition, when the checked Roll chain has one row.
+    pub(crate) const fn source_single_roll_at(&self, event: usize) -> Option<ScopeId> {
+        let scope = self.source_roll_head(event);
+        if scope == u16::MAX || self.source_order_u16(scope as usize * 9 + 6) != u16::MAX {
+            None
+        } else {
+            Some(ScopeId::roll_scope(scope))
+        }
     }
 
     pub(crate) const fn source_roll_starts(&self) -> Option<SourceRollStarts<'_>> {
@@ -560,6 +692,31 @@ impl CompiledProgramRef {
         self.source_precedes(end - 1, after)
     }
 
+    /// Structural nullable-prefix classification for a source-backed Roll.
+    /// The checked original body is a complete source subtree, so its last
+    /// row decides whole-body order. This grants no runtime permission.
+    pub(crate) fn nullable_roll_precedes(&self, scope: ScopeId, after: usize) -> bool {
+        if !self.source_roll_allows_empty(scope) {
+            return false;
+        }
+        self.nullable_roll_precedes_after_minimum(scope, after)
+    }
+
+    /// Original structural tail, entered only after the exact nullable query.
+    pub(crate) fn nullable_roll_precedes_after_minimum(
+        &self,
+        scope: ScopeId,
+        after: usize,
+    ) -> bool {
+        let Some((start, _, end)) = self.source_scope_bounds(scope) else {
+            return false;
+        };
+        start < end
+            && end <= after
+            && after < self.columns.atom_count()
+            && self.source_precedes(end - 1, after)
+    }
+
     const fn source_marker_lower_bound(&self, offset: usize) -> usize {
         let markers = self
             .columns
@@ -687,24 +844,46 @@ impl CompiledProgramRef {
     /// Read a roll enter at this source marker and its global atom interval.
     /// A local table cannot hide a source scope by omitting its own roll row.
     pub(crate) const fn source_roll_at(&self, marker: usize) -> Option<(ScopeId, usize, usize)> {
-        let markers = self
-            .columns
-            .scope_markers_for(self.source_scope_marker_count());
+        match self.source_roll_at_with_empty(marker) {
+            Some((scope, start, end, _)) => Some((scope, start, end)),
+            None => None,
+        }
+    }
+
+    /// Return this selected enter's raw minimum bit with its indexed bounds.
+    pub(crate) const fn source_roll_at_with_empty(
+        &self,
+        marker: usize,
+    ) -> Option<(ScopeId, usize, usize, bool)> {
+        let markers = if self.columns.has_ownership() {
+            let header = self.columns.ownership_header().offset as usize;
+            let count = self.read_u16_at(header) as usize;
+            ProgramColumnRange::new(header + 4, count, PROGRAM_IMAGE_SCOPE_MARKER_STRIDE)
+        } else {
+            self.columns.scope_markers()
+        };
         if marker >= markers.len as usize {
             return None;
         }
         let offset = markers.offset as usize + marker * PROGRAM_IMAGE_SCOPE_MARKER_STRIDE;
-        let scope = match ScopeId::decode_raw(self.read_u16_at(offset + 2)) {
+        // SourceRollGetterPrefilter uses the constructor's all-scope check.
+        // Only a Roll enter needs scope decoding and the indexed bounds.
+        let tag = self.byte_at(offset + 4);
+        if tag & 3 != 0 {
+            return None;
+        }
+        let raw_scope = self.read_u16_at(offset + 2);
+        if (raw_scope >> 13) & 3 != ScopeKind::Roll as u16 {
+            return None;
+        }
+        let scope = match ScopeId::decode_raw(raw_scope) {
             Some(scope) => scope,
             None => crate::invariant(),
         };
-        if !matches!(scope.kind(), Some(ScopeKind::Roll)) || self.byte_at(offset + 4) & 3 != 0 {
-            return None;
-        }
         let Some((start, _, end)) = self.source_scope_bounds(scope) else {
             crate::invariant();
         };
-        Some((scope, start, end))
+        Some((scope, start, end, tag & 8 != 0))
     }
 
     #[cfg(all(test, hibana_repo_tests))]

@@ -69,6 +69,71 @@ impl From<EventAdmissionError> for CursorInvariantError {
 }
 
 impl EventCursor {
+    /// A compact join can cover an earlier source ancestor through a row
+    /// which is still complete after that ancestor's roll restarts. Retained
+    /// receive continuations have explicit authority to use the old visit;
+    /// another outgoing acceptance must still see its current prerequisites.
+    /// Scan existing pending bits and the immutable source relation. Unrelated
+    /// parallel siblings and rows of another actor are not prerequisites.
+    fn retained_outgoing_predecessors_done(
+        &self,
+        target: LocalEventRow,
+        selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
+    ) -> bool {
+        if target.direction() == RoleLocalDirection::Recv || !self.has_retained_roll_completion() {
+            return true;
+        }
+        let end = target.index();
+        let after = target.effect().dense_ordinal();
+        let mut pending = self.pending_event_steps(0..end);
+        while let Some(prior) = pending.next() {
+            if let Some(next) = self.nullable_predecessor_end(prior, end) {
+                pending = self.pending_event_steps(next.min(end)..end);
+                continue;
+            }
+            #[cfg(hibana_profile)]
+            self.machine
+                .event_program
+                .work
+                .hit(super::super::work::Metric::Predecessor);
+            let (before, _) =
+                crate::invariant_some(self.machine().event_program().operation_at(prior));
+            // An outgoing or local row has no earlier half of the same
+            // message. Distinct source events use the checked structural
+            // order, which excludes separated parallel and route arms.
+            if !self
+                .program_ref()
+                .source_precedes(before.dense_ordinal(), after)
+            {
+                continue;
+            }
+            match self.event_conflict_row_admission_with_preview(
+                self.event_conflict_for_index(prior),
+                target.conflict(),
+                selected,
+            ) {
+                super::ConflictAdmission::Excluded { scope, arm } => {
+                    let next = self.excluded_arm_end(prior, scope, arm).min(end);
+                    pending = self.pending_event_steps(next..end);
+                    continue;
+                }
+                super::ConflictAdmission::Allowed | super::ConflictAdmission::Invalid => {}
+            }
+            if self.event_actor_is_local(prior, selected) == Some(false) {
+                continue;
+            }
+            // A completely done current arm can justify an unknown historical
+            // choice. This predicate checks that arm's actual current bits;
+            // the retained-roll bit alone never discharges a pending sender.
+            if let Some(done_end) = self.completed_retained_route_end(prior, end, selected) {
+                pending = self.pending_event_steps(done_end.min(end)..end);
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Compact guards can cover an ancestor through another join. Classifying
     /// a blocked future must still see that ancestor if it needs a view held by
     /// the future itself. Independent parallel siblings are never ancestors.
@@ -126,6 +191,13 @@ impl EventCursor {
         // its co-resident receive. A predecessor must occur in this prefix.
         let mut pending = self.pending_event_steps(0..index);
         while let Some(prior) = pending.next() {
+            if let Some(next) = self.nullable_predecessor_end(prior, index) {
+                // A structural optional prefix is not a hard held-view
+                // predecessor. Actual entry/cut rejection belongs to the
+                // kernel, which observes accepted and unpublished I/O.
+                pending = self.pending_event_steps(next.min(index)..index);
+                continue;
+            }
             #[cfg(hibana_profile)]
             self.machine
                 .event_program
@@ -395,6 +467,11 @@ impl EventCursor {
         }
         let mut preview = |scope| arm_for_scope(scope, EventArmView::Preview);
         if !self.event_lane_head_allows(progress_step, preview_conflict, &mut preview) {
+            return Err(EventBlocker::SourcePredecessor);
+        }
+        if !self.retained_outgoing_predecessors_done(row, &mut |scope| {
+            preview(scope).or_else(|| self.preview_conflict_arm(preview_conflict, scope))
+        }) {
             return Err(EventBlocker::SourcePredecessor);
         }
         Ok(EnabledEventCommit::new(

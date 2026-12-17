@@ -12,12 +12,14 @@ mod allocation;
 mod eff_list;
 mod endpoint_controller;
 mod endpoint_selectors;
+mod positive_entry;
 mod receive_lane_causality;
 mod route;
 mod scope_ranges;
 mod source_arena;
 
 use crate::eff;
+pub(crate) use positive_entry::{PositiveEntryGuard, PositiveEntrySource};
 
 mod scope;
 

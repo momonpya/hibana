@@ -1,4 +1,6 @@
 mod common;
+#[path = "support/coowned_wait_negatives.rs"]
+mod coowned_wait_negatives;
 #[path = "../examples/support/in_process.rs"]
 pub mod in_process;
 #[path = "support/pending_cancel.rs"]
@@ -122,6 +124,316 @@ async fn a_parallel_borrow_rejects_a_siblings_send_before_calling_any_resolver()
 
 fn choose_arm(arm: &DecisionArm) -> Result<DecisionArm, ResolverError> {
     Ok(*arm)
+}
+
+#[hibana_runtime::main(crate::in_process::InProcess::default())]
+#[test]
+async fn coowned_source_heads_share_callbacks_without_sharing_operations()
+-> Result<(), hibana::EndpointError> {
+    type FirstFile<'r> = Msg<1, hibana::Endpoint<'r, 9>>;
+    type SecondFile<'r> = Msg<2, hibana::Endpoint<'r, 10>>;
+    type First = Msg<3, u32>;
+    type Second = Msg<4, u32>;
+    type NoticeFirst = Msg<5, ()>;
+    type NoticeSecond = Msg<6, ()>;
+    type FirstAck = Msg<7, ()>;
+    type SecondAck = Msg<8, ()>;
+    const CHOOSE: u16 = 8202;
+    let source = g::seq(
+        g::par(g::send::<0, 2, FirstFile>(), g::send::<1, 2, SecondFile>()),
+        g::seq(
+            g::route(
+                g::seq(
+                    g::seq(g::send::<9, 0, First>(), g::send::<0, 2, FirstAck>()),
+                    g::seq(g::send::<2, 1, NoticeFirst>(), g::send::<1, 2, SecondAck>()),
+                ),
+                g::seq(
+                    g::seq(g::send::<10, 1, Second>(), g::send::<1, 2, SecondAck>()),
+                    g::seq(g::send::<2, 0, NoticeSecond>(), g::send::<0, 2, FirstAck>()),
+                ),
+            )
+            .resolve::<CHOOSE>()
+            .roll(),
+            g::par(g::send::<2, 0, FirstFile>(), g::send::<2, 1, SecondFile>()),
+        ),
+    );
+    let p0 = project::<0>(&source);
+    let p1 = project::<1>(&source);
+    let p2 = project::<2>(&source);
+    let p9 = project::<9>(&source);
+    let p10 = project::<10>(&source);
+    for (registration_view, reject_non_head) in [(9, false), (10, false), (9, true), (10, true)] {
+        let decision = (Cell::new(DecisionArm::Left), Cell::new(0usize));
+        let transport = TestTransport::new();
+        let mut slab = [0; 128 * 1024];
+        let mut storage = SessionKitStorage::uninit();
+        let rv = storage
+            .init()
+            .rendezvous(&mut slab, transport.clone())
+            .unwrap();
+        let resolver = ResolverRef::<CHOOSE>::decision_state(&decision, |state| {
+            state.1.set(state.1.get() + 1);
+            Ok(state.0.get())
+        });
+        if registration_view == 9 {
+            rv.set_resolver(&p9, resolver).unwrap();
+        } else {
+            rv.set_resolver(&p10, resolver).unwrap();
+        }
+        let session = SessionId::new(8202 + registration_view);
+        let mut first = rv.enter(session, &p0).unwrap();
+        let first_file = rv.enter(session, &p9).unwrap();
+        let mut second = rv.enter(session, &p1).unwrap();
+        let second_file = rv.enter(session, &p10).unwrap();
+        let mut service = rv.enter(session, &p2).unwrap();
+        async {
+            async { first.send::<FirstFile>(first_file).await };
+            async { second.send::<SecondFile>(second_file).await };
+            Ok(())
+        }
+        .await?;
+        let (mut first_file, mut second_file) = async {
+            let [mut a, mut b] = service.par()?;
+            async { a.recv::<FirstFile>().await };
+            async { b.recv::<SecondFile>().await };
+        }
+        .await?;
+        if reject_non_head {
+            // A rejected protocol misuse may fault its session. Check the
+            // non-head in its own fixture, before any resolver or wire output.
+            assert!(service.send::<First>(&99).await.is_err());
+            assert_eq!(decision.1.get(), 0);
+            assert!(transport.queue_is_empty());
+            continue;
+        }
+        for (visit, right) in [false, true, false, true, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            decision.0.set(if right {
+                DecisionArm::Right
+            } else {
+                DecisionArm::Left
+            });
+            if right {
+                let calls_before = decision.1.get();
+                if visit == 0 {
+                    let mut waiting = pin!(first_file.send::<First>(&99));
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+                } else {
+                    let error = first_file.send::<First>(&99).await.unwrap_err();
+                    assert!(error.is_unavailable(), "{error:?}");
+                }
+                assert_eq!(decision.1.get(), calls_before + 1);
+                let mut refused = pin!(first_file.offer());
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(
+                    !matches!(refused.as_mut().poll(&mut cx), Poll::Ready(Ok(_))),
+                    "view9 must not publish view10's selected operation"
+                );
+            } else {
+                let calls_before = decision.1.get();
+                if visit == 0 {
+                    let mut waiting = pin!(second_file.send::<Second>(&99));
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+                } else {
+                    let error = second_file.send::<Second>(&99).await.unwrap_err();
+                    assert!(error.is_unavailable(), "{error:?}");
+                }
+                assert_eq!(decision.1.get(), calls_before + 1);
+                let mut refused = pin!(second_file.offer());
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(
+                    !matches!(refused.as_mut().poll(&mut cx), Poll::Ready(Ok(_))),
+                    "view10 must not publish view9's selected operation"
+                );
+            }
+            assert!(transport.queue_is_empty());
+            let value = visit as u32 + 73;
+            async {
+                async {
+                    if right {
+                        second_file.send::<Second>(&value).await?;
+                        service.recv::<SecondAck>().await?;
+                        service.send::<NoticeSecond>(&()).await?;
+                        service.recv::<FirstAck>().await?;
+                    } else {
+                        first_file.send::<First>(&value).await?;
+                        service.recv::<FirstAck>().await?;
+                        service.send::<NoticeFirst>(&()).await?;
+                        service.recv::<SecondAck>().await?;
+                    }
+                    Ok(())
+                };
+                async {
+                    if right {
+                        first.recv::<NoticeSecond>().await?;
+                    } else {
+                        assert_eq!(first.recv::<First>().await?, value);
+                    }
+                    first.send::<FirstAck>(&()).await?;
+                    Ok(())
+                };
+                async {
+                    if right {
+                        assert_eq!(second.recv::<Second>().await?, value);
+                    } else {
+                        second.recv::<NoticeFirst>().await?;
+                    }
+                    second.send::<SecondAck>(&()).await?;
+                    Ok(())
+                };
+                Ok(())
+            }
+            .await?;
+            assert!(transport.queue_is_empty());
+        }
+        let [mut a, mut b] = service.par()?;
+        async {
+            async { a.send::<FirstFile>(first_file).await };
+            async { b.send::<SecondFile>(second_file).await };
+            async { first.recv::<FirstFile>().await.map(drop) };
+            async { second.recv::<SecondFile>().await.map(drop) };
+            Ok(())
+        }
+        .await?;
+        assert!(transport.queue_is_empty());
+    }
+    Ok(())
+}
+
+#[hibana_runtime::main(crate::in_process::InProcess::default())]
+#[test]
+async fn a_fresh_coowned_wire_head_retains_its_future_while_the_other_view_advances()
+-> Result<(), hibana::EndpointError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct CountWake(AtomicUsize);
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    type Loan9<'r> = Msg<11, hibana::Endpoint<'r, 9>>;
+    type Loan10<'r> = Msg<12, hibana::Endpoint<'r, 10>>;
+    type First = Msg<13, u32>;
+    type Second = Msg<14, u32>;
+    type FirstAck = Msg<15, ()>;
+    type SecondAck = Msg<16, ()>;
+    const CHOOSE: u16 = 8203;
+    let source = g::seq(
+        g::par(g::send::<0, 2, Loan9>(), g::send::<0, 2, Loan10>()),
+        g::seq(
+            g::route(
+                g::seq(g::send::<9, 0, First>(), g::send::<0, 2, FirstAck>()),
+                g::seq(g::send::<10, 0, Second>(), g::send::<0, 2, SecondAck>()),
+            )
+            .resolve::<CHOOSE>()
+            .roll(),
+            g::par(g::send::<2, 0, Loan9>(), g::send::<2, 0, Loan10>()),
+        ),
+    );
+    let p0 = project::<0>(&source);
+    let p2 = project::<2>(&source);
+    let p9 = project::<9>(&source);
+    let p10 = project::<10>(&source);
+    let decision = Cell::new(DecisionArm::Left);
+    let transport = TestTransport::new();
+    let mut slab = [0; 128 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let rv = storage
+        .init()
+        .rendezvous(&mut slab, transport.clone())
+        .unwrap();
+    rv.set_resolver(
+        &p10,
+        ResolverRef::<CHOOSE>::decision_state(&decision, |value| Ok(value.get())),
+    )
+    .unwrap();
+    let sid = SessionId::new(8203);
+    let mut owner = rv.enter(sid, &p0).unwrap();
+    let mut service = rv.enter(sid, &p2).unwrap();
+    let file9 = rv.enter(sid, &p9).unwrap();
+    let file10 = rv.enter(sid, &p10).unwrap();
+    {
+        let [mut first, mut second] = owner.par()?;
+        async {
+            async { first.send::<Loan9>(file9).await };
+            async { second.send::<Loan10>(file10).await };
+            Ok(())
+        }
+        .await?;
+    }
+    let (mut file9, mut file10) = async {
+        let [mut first, mut second] = service.par()?;
+        async { first.recv::<Loan9>().await };
+        async { second.recv::<Loan10>().await };
+    }
+    .await?;
+    let value = 7315u32;
+    let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    {
+        let mut pending = pin!(file10.send::<Second>(&value));
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(
+            transport.queue_is_empty(),
+            "waiting must not initialize transport"
+        );
+        let before_wake = wake.0.load(Ordering::SeqCst);
+        file9.send::<First>(&17).await?;
+        assert!(
+            wake.0.load(Ordering::SeqCst) > before_wake,
+            "a committed different head must wake the retained live operation"
+        );
+        assert!(
+            matches!(pending.as_mut().poll(&mut cx), Poll::Pending),
+            "the original future must remain pending before the first arm's reply"
+        );
+        assert_eq!(owner.recv::<First>().await?, 17);
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+        owner.send::<FirstAck>(&()).await?;
+        assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+        service.recv::<FirstAck>().await?;
+        decision.set(DecisionArm::Right);
+        pending.as_mut().await?;
+    }
+    assert_eq!(
+        owner.recv::<Second>().await?,
+        value,
+        "same future must retain its exact input"
+    );
+    owner.send::<SecondAck>(&()).await?;
+    service.recv::<SecondAck>().await?;
+    {
+        let [mut first, mut second] = service.par()?;
+        async {
+            async { first.send::<Loan9>(file9).await };
+            async { second.send::<Loan10>(file10).await };
+            Ok(())
+        }
+        .await?;
+    }
+    {
+        let [mut first, mut second] = owner.par()?;
+        async {
+            async { first.recv::<Loan9>().await.map(drop) };
+            async { second.recv::<Loan10>().await.map(drop) };
+            Ok(())
+        }
+        .await?;
+    }
+    assert!(transport.queue_is_empty());
+    Ok(())
 }
 
 fn same_label_outbound_program<const ROLE: u8>() -> RoleProgram<ROLE> {

@@ -1,0 +1,20 @@
+'Hibana.CompletedBorrowPreference.a_complete_group_has_no_unfinished_participating_row' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.CompletedBorrowPreference.completion_is_exactly_the_absence_of_pending_view_rows' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.CompletedBorrowPreference.completing_all_possible_rows_completes_each_compatible_source_path' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.CompletedBorrowPreference.a_completed_row_has_no_current_source_candidate' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.an_admitted_row_in_a_complete_group_requires_a_fresh_visit' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.CompletedBorrowPreference.a_complete_group_is_a_repeat_candidate' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.an_unfinished_group_without_an_origin_remains_current' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.selection_retains_an_original_candidate' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.selection_never_expands_existing_eligibility' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.selected_regions_keep_every_existing_frontier_condition' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.a_parked_frame_stays_in_its_selected_region' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.an_eligible_forward_group_prevents_repeat_fallback' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.CompletedBorrowPreference.a_completed_child_does_not_hide_its_valid_forward_continuation' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.a_repeat_without_an_origin_is_preserved_when_no_forward_group_exists' depends on axioms: [propext]
+'Hibana.CompletedBorrowPreference.an_ineligible_parallel_sibling_cannot_be_selected' depends on axioms: [propext]

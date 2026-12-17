@@ -470,3 +470,113 @@ const fn actor_operation_mask(from: u8, to: u8, sender: bool, receiver: bool) ->
         ((sender as u8) << 1) | ((receiver as u8) << 2)
     }
 }
+
+// Diagnostic-only copy; all original validation checks remain above.
+#[cfg(all(hibana_profile, any(unix, windows)))]
+impl RoleImageRef {
+    pub(super) fn profile_validate_resident_events<const E: usize>(
+        &self,
+        rows: &ValidationRows<E>,
+    ) {
+        extern crate std;
+        let mut last = std::time::Instant::now();
+        let mut lap = |phase: &str| {
+            std::eprintln!(
+                "IMAGE129 role={} event_phase={} ns={}",
+                self.role,
+                phase,
+                last.elapsed().as_nanos()
+            );
+            last = std::time::Instant::now();
+        };
+        let count = self.local_step_count();
+        let scopes = self.footprint().route_scope_count;
+        self.profile_validate_roll_projection(rows);
+        lap("roll_projection");
+        self.validate_operation_index(rows);
+        lap("operation_index");
+        let lanes = self.lanes();
+        let mut slot = 0;
+        while slot < scopes {
+            let Some(scope) = lanes.route_scope_by_slot(slot) else {
+                invalid_resident_descriptor();
+            };
+            // The exact scope index proves uniqueness without requiring the
+            // descriptor's scope identifiers to be sorted by slot.
+            match self.route_scope_slot(scope) {
+                Some(found) if found == slot => {}
+                _ => invalid_resident_descriptor(),
+            }
+            let _ = lanes.route_scope_reentry_by_slot(slot);
+            slot += 1;
+        }
+        lap("route_scope_indexes");
+        // The mandatory lane_columns_are_coherent pass in new already validates
+        // every arm encoding, event bound, zero/step relation and cumulative
+        // lane-step prefix. Reuse those proved row
+        // bounds instead of re-scanning all preceding packed rows.
+        // Route rows occur in source preorder. Walk their nested intervals once
+        // to verify every parent and event context, including omitted ancestors.
+        let mut current: Option<RouteContext> = None;
+        let mut next_scope = 0;
+        let mut pending = self.route_context(next_scope);
+        let mut idx = 0;
+        while idx < count {
+            while let Some(route) = current {
+                if idx < route.extent.end() {
+                    break;
+                }
+                current = match route.parent.to_conflict() {
+                    Some(LocalConflict::RouteArm { scope, .. }) => {
+                        let parent = match self.route_scope_slot(scope) {
+                            Some(parent) => parent,
+                            None => invalid_resident_descriptor(),
+                        };
+                        match self.route_context(parent) {
+                            Some(context) => Some(context),
+                            None => invalid_resident_descriptor(),
+                        }
+                    }
+                    _ => None,
+                };
+            }
+            while next_scope < scopes {
+                let Some(route) = pending else {
+                    next_scope += 1;
+                    pending = self.route_context(next_scope);
+                    continue;
+                };
+                if route.extent.start() > idx {
+                    break;
+                }
+                if route.extent.start() < idx {
+                    invalid_resident_descriptor();
+                }
+                let expected = interval_conflict(current, route.extent.start(), route.extent.end());
+                if !same_conflict(route.parent, expected) {
+                    invalid_resident_descriptor();
+                }
+                current = Some(route);
+                next_scope += 1;
+                pending = self.route_context(next_scope);
+            }
+            let expected = interval_conflict(current, idx, idx + 1);
+            if !same_conflict(self.event_conflict_for_index(idx), expected) {
+                invalid_resident_descriptor();
+            }
+            idx += 1;
+        }
+        while next_scope < scopes {
+            if pending.is_some() {
+                invalid_resident_descriptor();
+            }
+            next_scope += 1;
+            pending = self.route_context(next_scope);
+        }
+        lap("route_contexts");
+        let receipts = self.validate_owned_receipts(rows);
+        lap("owned_receipts");
+        self.validate_roll_entry_receipts(&receipts);
+        lap("entry_receipts");
+    }
+}

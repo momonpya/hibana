@@ -209,7 +209,7 @@ fn static_inventory_rejects_hidden_claims_and_changed_closures() {
             .arg("--static")
             .arg(&root)
             .arg(&snapshot)
-            .args(["1", "0", "0", "1"])
+            .args(["1", "0", "0", "1", "0"])
             .env("PATH", root.join("bin"))
             .output()
             .unwrap()

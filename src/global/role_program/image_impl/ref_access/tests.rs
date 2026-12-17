@@ -11,6 +11,7 @@ use std::{boxed::Box, panic::catch_unwind};
 
 mod actor_rows;
 mod operation_index;
+mod positive_entry;
 mod route_commit;
 mod route_topology;
 
@@ -176,6 +177,18 @@ fn ordinary_roll_rows_must_match_the_complete_source_projection() {
         );
     });
     reject(rows, |_, columns, _| columns.roll_scopes.len -= 1);
+    // A valid packed minimum bit is still invalid when the immutable source
+    // is positive. The local row cannot lower the source's minimum.
+    reject(rows, |bytes, columns, _| {
+        let offset = columns.roll_scopes.offset as usize;
+        let raw = u16_at(bytes, offset) | ScopeId::LOCAL_CAPACITY;
+        put(bytes, offset, raw);
+    });
+    reject(rows, |bytes, columns, _| {
+        let offset = columns.roll_scopes.offset as usize;
+        let raw = u16_at(bytes, offset) | 0x4000;
+        put(bytes, offset, raw);
+    });
     reject(rows, |bytes, columns, _| {
         let start = columns.roll_scopes.offset as usize;
         let stride = crate::global::role_program::ROLE_IMAGE_ROLL_SCOPE_STRIDE;
@@ -183,6 +196,30 @@ fn ordinary_roll_rows_must_match_the_complete_source_projection() {
             bytes.swap(start + byte, start + stride + byte);
         }
     });
+}
+
+#[test]
+fn nullable_roll_row_metadata_preserves_scope_identity_and_positive_bytes() {
+    use crate::global::role_program::PackedRollScopeRow;
+    for ordinal in 0..ScopeId::LOCAL_CAPACITY {
+        let scope = ScopeId::roll_scope(ordinal);
+        let positive = PackedRollScopeRow::new(scope, PackedLaneRange::new(2, 3));
+        let nullable = positive.with_allows_empty(true);
+        assert_eq!(positive.scope_raw(), ordinal);
+        assert!(!positive.allows_empty());
+        assert_eq!(nullable.scope_raw(), ordinal | ScopeId::LOCAL_CAPACITY);
+        assert!(nullable.scope().same(scope));
+        assert!(nullable.allows_empty());
+        assert_eq!(nullable.event_row_raw(), positive.event_row_raw());
+        assert_eq!(nullable.retirement_raw(), positive.retirement_raw());
+        assert_eq!(nullable.with_allows_empty(false).scope_raw(), ordinal);
+    }
+    for raw in 0u16..=u16::MAX {
+        assert_eq!(
+            PackedRollScopeRow::valid_scope_raw(raw),
+            raw < 2 * ScopeId::LOCAL_CAPACITY
+        );
+    }
 }
 
 fn copy(rows: &RoleImageRef) -> [u8; 2048] {

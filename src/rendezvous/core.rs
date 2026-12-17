@@ -197,6 +197,8 @@ pub(crate) enum EndpointLeaseState {
     Reserved = 1,
     Published = 2,
     MembershipSealed = 3,
+    PublishedWake = 4,
+    MembershipSealedWake = 5,
 }
 
 impl EndpointLeaseState {
@@ -207,19 +209,49 @@ impl EndpointLeaseState {
 
     #[inline]
     const fn is_published(self) -> bool {
-        matches!(self, Self::Published | Self::MembershipSealed)
+        matches!(
+            self,
+            Self::Published
+                | Self::MembershipSealed
+                | Self::PublishedWake
+                | Self::MembershipSealedWake
+        )
     }
 
     #[inline]
     const fn is_membership_sealed(self) -> bool {
-        matches!(self, Self::MembershipSealed)
+        matches!(self, Self::MembershipSealed | Self::MembershipSealedWake)
     }
 
     #[inline]
     const fn seal_membership(self) -> Option<Self> {
         match self {
             Self::Published | Self::MembershipSealed => Some(Self::MembershipSealed),
+            Self::PublishedWake | Self::MembershipSealedWake => Some(Self::MembershipSealedWake),
             Self::Vacant | Self::Reserved => None,
+        }
+    }
+
+    #[inline]
+    const fn has_pending_wake(self) -> bool {
+        matches!(self, Self::PublishedWake | Self::MembershipSealedWake)
+    }
+
+    #[inline]
+    const fn request_wake(self) -> Self {
+        match self {
+            Self::Published => Self::PublishedWake,
+            Self::MembershipSealed => Self::MembershipSealedWake,
+            state => state,
+        }
+    }
+
+    #[inline]
+    const fn without_wake(self) -> Self {
+        match self {
+            Self::PublishedWake => Self::Published,
+            Self::MembershipSealedWake => Self::MembershipSealed,
+            state => state,
         }
     }
 }
@@ -270,7 +302,7 @@ where
 
     #[inline]
     pub(crate) fn access_is_busy(&self) -> bool {
-        self.access_state.get() != RendezvousAccessState::Available
+        !self.access_state.get().is_available()
     }
 
     pub(crate) const fn endpoint_operation_access_state(&self) -> &Cell<RendezvousAccessState> {
@@ -279,18 +311,14 @@ where
 
     #[inline]
     pub(crate) fn acquire_registry_lease(&self) {
-        if self.access_state.get() != RendezvousAccessState::Available {
-            crate::invariant();
-        }
-        self.access_state.set(RendezvousAccessState::RegistryLease);
+        let next = crate::invariant_some(self.access_state.get().begin_registry());
+        self.access_state.set(next);
     }
 
     #[inline]
     pub(crate) fn release_registry_lease(&self) {
-        if self.access_state.get() != RendezvousAccessState::RegistryLease {
-            crate::invariant();
-        }
-        self.access_state.set(RendezvousAccessState::Available);
+        let next = crate::invariant_some(self.access_state.get().finish_registry());
+        self.access_state.set(next);
     }
 
     #[inline]

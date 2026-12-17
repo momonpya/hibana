@@ -18,6 +18,35 @@ where
         &mut self,
         carried_key: Option<InboundFrameKey>,
         carried_observation: Option<super::lane_port::FrameObservation>,
+        mode: crate::endpoint::OfferMode,
+    ) -> RecvResult<Option<ObservedIngressSelection>> {
+        // Preserve the complete original classifier, including ambiguity,
+        // custody, predecessor and mismatch errors. Interest can only defer
+        // its unique valid receive before materialization or acceptance.
+        let selection = self.classify_observed_ingress(carried_key, carried_observation)?;
+        let index = match &selection {
+            Some(ObservedIngressSelection::OrdinaryReceive(index)) => Some(index.as_usize()),
+            Some(ObservedIngressSelection::Branch(branch)) => branch.observed_target_index(),
+            Some(ObservedIngressSelection::PendingReceive(_)) | None => None,
+        };
+        if let Some(index) = index {
+            let meta = self
+                .progress
+                .cursor
+                .try_recv_meta_at(index)
+                .ok_or(RecvError::PhaseInvariant)?;
+            if mode.excludes(meta.label, meta.payload_kind) {
+                return Ok(Some(ObservedIngressSelection::PendingReceive(meta.lane)));
+            }
+        }
+        Ok(selection)
+    }
+
+    #[inline(never)]
+    fn classify_observed_ingress(
+        &mut self,
+        carried_key: Option<InboundFrameKey>,
+        carried_observation: Option<super::lane_port::FrameObservation>,
     ) -> RecvResult<Option<ObservedIngressSelection>> {
         let Some(key) = carried_key else {
             return Ok(None);

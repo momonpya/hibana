@@ -45,6 +45,7 @@ pub(crate) enum ResolverOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResolverErrorKind {
     Reject,
+    Unavailable,
     Cluster(ClusterError),
 }
 
@@ -73,6 +74,26 @@ impl ResolverError {
             op: ResolverOp::Reject,
             kind: ResolverErrorKind::Reject,
         }
+    }
+
+    /// Refuse a fresh ordinary Wire send before payload admission so it can
+    /// be retried after the application's actual decision input changes.
+    ///
+    /// This is recoverable only for an exact owned source head with no live
+    /// choice or parked branch. Offers, owned transfers and other unsupported
+    /// contexts retain terminal resolver rejection. It does not select an arm,
+    /// transmit a frame, or make a successful operation available by itself.
+    #[inline]
+    pub fn unavailable() -> Self {
+        Self {
+            op: ResolverOp::ResolveDecision,
+            kind: ResolverErrorKind::Unavailable,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_unavailable(self) -> bool {
+        matches!(self.kind, ResolverErrorKind::Unavailable)
     }
 
     #[inline]

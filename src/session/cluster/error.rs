@@ -145,6 +145,10 @@ pub(crate) enum ClusterError {
     /// Registered resolver rejected the operation.
     ResolverReject { resolver_id: u16 },
 
+    /// Callback requested refusal before an ordinary borrowed send is admitted.
+    /// The endpoint must check its exact current contract before making this recoverable.
+    ResolverUnavailable { resolver_id: u16 },
+
     /// Registered resolver metadata does not match the resident dynamic resolver site.
     DynamicResolverInvariant { resolver_id: u16 },
 }

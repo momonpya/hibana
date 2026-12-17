@@ -606,7 +606,10 @@ where
         }
         let resolution = match resolver_result {
             Ok(resolution) => resolution,
-            Err(ClusterError::ResolverReject { resolver_id }) => {
+            Err(
+                ClusterError::ResolverReject { resolver_id }
+                | ClusterError::ResolverUnavailable { resolver_id },
+            ) => {
                 self.emit_dynamic_resolver_reject_audit(scope_id, resolver_id);
                 return Ok(RouteResolveStep::Reject(resolver_id));
             }

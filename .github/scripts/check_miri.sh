@@ -74,6 +74,10 @@ run_miri_test \
   --test miri_runtime_owner
 
 run_miri_test \
+  incoming-only-offer \
+  -p hibana --test incoming_offer
+
+run_miri_test \
   borrowed-transport-handles \
   -p hibana --test transport_borrow
 
@@ -143,6 +147,25 @@ run_miri_test \
     a_fresh_roll_send_waits_for_another_views_unconsumed_reply -- --exact --test-threads=1
   run_miri_test choice-reentry-parallel-retirement -p hibana --test route_branch_receive_continuation \
     parallel_retirement_follows_a_completed_choice_in_a_different_roll_arm -- --exact --test-threads=1
+  run_miri_test declared-inactive-resolver-arm -p hibana --test dynamic_route_scope_resolver \
+    inactive_arm:: -- --test-threads=1
+  run_miri_test coowned-source-head-wait -p hibana --test send_route_authority \
+    coowned -- --test-threads=1
+  run_miri_test foreign-receiver-direct-current-peer -p hibana --test foreign_receiver_restoration \
+    direct_foreign_receiver_refusal_preserves_the_real_alignment_and_returns -- --exact --test-threads=1
+  run_miri_test foreign-receiver-held-current-peer -p hibana --test foreign_receiver_restoration \
+    a_held_peer_does_not_bypass_the_current_foreign_receiver_header -- --exact --test-threads=1
+  run_miri_test foreign-receiver-fresh-occurrence -p hibana --test foreign_receiver_restoration \
+    a_previous_return_does_not_discharge_a_fresh_received_occurrence -- --exact --test-threads=1
+  run_miri_test foreign-receiver-required-return-drop -p hibana --test foreign_receiver_restoration \
+    dropping_the_required_return_payload_remains_terminal -- --exact --test-threads=1
+)
+(
+  hibana_disable_repo_tests_cfg
+  export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }--cfg hibana_generated_protocols"
+  export HIBANA_GENERATED_PROTOCOL_SHAPES="$ROOT_DIR/tests/support/retained_continuation.rs"
+  run_miri_test retained-choice-current-predecessors -p hibana --lib \
+    endpoint::generated_protocol_shapes::retained_continuation:: -- --test-threads=1
 )
 fi
 

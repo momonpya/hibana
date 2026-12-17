@@ -167,5 +167,5 @@ mod rendezvous;
 
 // Endpoint facade
 pub use endpoint::{
-    Endpoint, EndpointBorrow, EndpointError, EndpointPeers, RouteBranch, SendRequest,
+    Endpoint, EndpointBorrow, EndpointError, EndpointPeers, MessageSet, RouteBranch, SendRequest,
 };

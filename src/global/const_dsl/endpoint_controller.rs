@@ -44,14 +44,27 @@ pub(crate) const fn first_visible_controller<const E: usize>(
     if start >= end || start >= eff_list.len() {
         return FirstVisibleController::Absent;
     }
-    if let Some(route_enter) = route_enter_at(markers, start, end, 0) {
+    let route = route_enter_at(markers, start, end, 0);
+    let parallel = parallel_enter_at(markers, start, end, 0);
+    // Both kinds may start at this offset. Source preorder chooses the
+    // outer prefix: a route nested in the left side of a parallel prefix
+    // must not hide that parallel prefix's other first sender.
+    let route_first = match (route, parallel) {
+        (Some(route), Some(parallel)) => {
+            markers.at(route).scope_id.local_ordinal()
+                < markers.at(parallel).scope_id.local_ordinal()
+        }
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if route_first && let Some(route_enter) = route {
         let [(arm0_start, arm0_end), (arm1_start, arm1_end)] =
             route_arm_ranges_from_first_enter(markers, route_enter);
         return first_visible_controller(eff_list, (arm0_start, arm0_end), actors).merge(
             first_visible_controller(eff_list, (arm1_start, arm1_end), actors),
         );
     }
-    if let Some(par_enter) = parallel_enter_at(markers, start, end, 0) {
+    if let Some(par_enter) = parallel {
         let Some((arm0_start, arm0_end, arm1_start, arm1_end)) =
             parallel_arm_ranges_from_enter(markers, par_enter)
         else {

@@ -1,6 +1,7 @@
 pub(crate) mod large_choreography;
 pub(crate) mod lean_choreo;
 pub(crate) mod lean_descriptor;
+pub(crate) mod positive_entry_fixture;
 
 #[path = "../../tests/common/mod.rs"]
 pub(crate) mod transport;

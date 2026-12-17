@@ -1,9 +1,33 @@
 use super::super::{Rendezvous, Sidecar, Transport};
 use super::{PersistentSidecarLease, ResidentSidecarKind};
 use crate::{
-    rendezvous::core::{EndpointLeaseId, EndpointLeaseRecord, EndpointLeaseSlot},
+    rendezvous::core::{
+        EndpointLeaseId, EndpointLeaseRecord, EndpointLeaseSlot, RendezvousAccessState,
+    },
     session::cluster::error::ResourceScope,
 };
+
+/// Keep the current actor's notification if a Waker unwinds. The slot and its
+/// generation are revalidated rather than retaining a relocatable record.
+struct PendingEndpointWake<'a, 'rv, 'cfg, T: Transport> {
+    rendezvous: &'a Rendezvous<'rv, 'cfg, T>,
+    actor: EndpointLeaseId,
+    generation: u32,
+    finished: bool,
+}
+
+impl<T: Transport> Drop for PendingEndpointWake<'_, '_, '_, T> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.rendezvous
+                .request_endpoint_wake(self.actor, self.generation);
+            // The callback may destroy this actor before the sweep reaches
+            // another dirty actor. Preserve that remaining notification too.
+            let state = &self.rendezvous.access_state;
+            state.set(state.get().request_wake());
+        }
+    }
+}
 
 pub(in crate::rendezvous::core) enum EndpointLeaseCapacityPlan {
     Retained,
@@ -118,6 +142,66 @@ where
         self.with_endpoint_lease_record(lease_slot, generation, EndpointLeaseRecord::slot)
     }
 
+    /// A released view can enable other views only in its own actor. Keep the
+    /// actor identity in the existing slot state, plus a rendezvous summary for
+    /// an O(1) fast path. No mutable record or callback spans this update.
+    pub(crate) fn request_endpoint_wake(&self, actor: EndpointLeaseId, generation: u32) {
+        let marked = self
+            .with_endpoint_lease_record(actor, generation, |record| {
+                let slot = record.slot();
+                record.set_slot(EndpointLeaseSlot {
+                    state: slot.state.request_wake(),
+                    ..slot
+                });
+            })
+            .is_some();
+        if marked {
+            self.access_state
+                .set(self.access_state.get().request_wake());
+        }
+    }
+
+    /// Call only at an outer boundary. Busy access preserves all notifications.
+    /// A Pending poll without disposal does not scan or wake. Return whether
+    /// `observed` was notified, so a normal Ready actor wake can be coalesced.
+    pub(crate) fn flush_pending_endpoint_wakes(
+        &self,
+        observed: Option<(EndpointLeaseId, u32)>,
+    ) -> bool {
+        if self.access_state.get() != RendezvousAccessState::AvailableWake {
+            return false;
+        }
+        self.access_state.set(RendezvousAccessState::Available);
+        let mut observed_woken = false;
+        let limit = self.endpoint_lease_slot_count();
+        for actor_index in 0..limit {
+            let Some(slot) = self.endpoint_lease_slot_by_index(actor_index) else {
+                break;
+            };
+            if !slot.state.has_pending_wake() {
+                continue;
+            }
+            let actor = crate::invariant_some(EndpointLeaseId::try_from(actor_index).ok());
+            self.write_endpoint_lease_slot(
+                actor_index,
+                EndpointLeaseSlot {
+                    state: slot.state.without_wake(),
+                    ..slot
+                },
+            );
+            let mut pending = PendingEndpointWake {
+                rendezvous: self,
+                actor,
+                generation: slot.generation,
+                finished: false,
+            };
+            self.wake_actor_endpoint_waiters(actor, slot.generation, None);
+            pending.finished = true;
+            observed_woken |= observed == Some((actor, slot.generation));
+        }
+        observed_woken
+    }
+
     pub(crate) fn wake_session_endpoint_waiters(
         &self,
         sid: crate::session::types::SessionId,
@@ -174,7 +258,7 @@ where
                 let Some(view) = actor.views.as_slice().get(view_index) else {
                     break;
                 };
-                let Some(operation) = view.operation(operation_index) else {
+                let Some(operation) = view.operation_at_slot(operation_index) else {
                     view_index += 1;
                     operation_index = 0;
                     continue;

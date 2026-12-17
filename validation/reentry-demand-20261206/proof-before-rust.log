@@ -1,0 +1,9 @@
+Lean (version 4.30.0, x86_64-unknown-linux-gnu, commit d024af099ca4bf2c86f649261ebf59565dc8c622, Release)
+'Hibana.ReentryDemandPruning.possible_use_covers_every_completion' depends on axioms: [propext]
+'Hibana.ReentryDemandPruning.impossible_use_stays_absent_under_refinement' depends on axioms: [propext]
+'Hibana.ReentryDemandPruning.unseeded_event_without_endpoint_demand_is_identity' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.ReentryDemandPruning.irrelevant_event_is_identity_for_every_refinement' depends on axioms: [propext, Quot.sound]
+'Hibana.ReentryDemandPruning.pruning_preserves_every_completed_dependency_event' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.ReentryDemandPruning.equal_event_transfers_preserve_the_backward_fold' depends on axioms: [propext, Quot.sound]

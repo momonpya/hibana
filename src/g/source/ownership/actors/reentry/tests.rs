@@ -2,6 +2,158 @@ use super::super::super::{Message, validate};
 use super::*;
 
 #[test]
+fn irrelevant_conditional_dependency_events_preserve_every_completion() {
+    let leaf = Source::Send(Message {
+        from: EndpointKey {
+            component: 0,
+            role: 4,
+        },
+        to: EndpointKey {
+            component: 0,
+            role: 5,
+        },
+        label: 1,
+        payload: Payload::Wire { schema: 0 },
+    });
+    let choice = Source::route(&leaf, &leaf, None);
+    let source = Source::seq(&choice, &leaf);
+    let scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let messages = wire_events::<3>(&source);
+    let actors = [0u16, 1, 127, 255];
+    let initial = Context::new(&[]);
+    let mut compared = 0;
+    for encoded in 0..256usize {
+        let senders = [actors[encoded & 3], actors[(encoded >> 2) & 3]];
+        let receivers = [actors[(encoded >> 4) & 3], actors[(encoded >> 6) & 3]];
+        let image = ActorImage::<3, 2>::causal_fixture(
+            &[[4, 5], [4, 5], [256, 257]],
+            &[(scope, senders), (scope, receivers)],
+        );
+        let checker = Checker::wire_fixture(&source, &image, &messages);
+        for mask in 0..16u8 {
+            let mut demand = [0u64; ACTOR_WORDS];
+            for (bit, actor) in actors.into_iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    demand[actor as usize / 64] |= 1 << (actor % 64);
+                }
+            }
+            let demanded = |actor: u16| demand[actor as usize / 64] & (1 << (actor % 64)) != 0;
+            let irrelevant = senders
+                .into_iter()
+                .chain(receivers)
+                .all(|actor| !demanded(actor));
+            for seed in 0..4u8 {
+                let mut partial_needed = [0, 0, seed];
+                let mut partial_demand = demand;
+                let partial_result =
+                    checker.dependency_event(2, &mut partial_needed, &mut partial_demand, &initial);
+                if seed == 0 && irrelevant {
+                    assert_eq!(partial_result, Ok(()));
+                    assert_eq!(partial_needed, [0, 0, seed]);
+                    assert_eq!(partial_demand, demand);
+                } else {
+                    // A potentially relevant unknown owner is still resolved
+                    // by the original source choice, never guessed or merged.
+                    assert_eq!(partial_result, Err(scope));
+                }
+                for (index, arm) in [Arm::Left, Arm::Right].into_iter().enumerate() {
+                    let path = initial.select(Selection { scope, arm });
+                    let sender = senders[index];
+                    let receiver = receivers[index];
+                    let receive = seed & 2 != 0 || demanded(receiver);
+                    let send = seed & 1 != 0 || demanded(sender) || receive;
+                    let expected_bits = u8::from(send) | (u8::from(receive) << 1);
+                    let mut expected_demand = demand;
+                    for (required, actor) in [(send, sender), (receive, receiver)] {
+                        if required {
+                            expected_demand[actor as usize / 64] |= 1 << (actor % 64);
+                        }
+                    }
+                    let mut needed = [0, 0, seed];
+                    let mut incoming = demand;
+                    assert_eq!(
+                        checker.dependency_event(2, &mut needed, &mut incoming, &path),
+                        Ok(())
+                    );
+                    assert_eq!(needed, [0, 0, expected_bits]);
+                    assert_eq!(incoming, expected_demand);
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 32_768);
+}
+
+#[test]
+fn partial_actor_choices_can_rule_out_an_unresolved_nested_dependency() {
+    let leaf = Source::Send(Message {
+        from: EndpointKey {
+            component: 0,
+            role: 4,
+        },
+        to: EndpointKey {
+            component: 0,
+            role: 5,
+        },
+        label: 1,
+        payload: Payload::Wire { schema: 0 },
+    });
+    let inner = Source::route(&leaf, &leaf, None);
+    let choice = Source::route(&inner, &leaf, None);
+    let source = Source::seq(&choice, &leaf);
+    let inner_scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let outer_scope = Scope {
+        start: 0,
+        split: 2,
+        stop: 3,
+    };
+    let messages = wire_events::<4>(&source);
+    let image = ActorImage::<4, 3>::causal_fixture(
+        &[[4, 5], [4, 5], [4, 5], [257, 258]],
+        &[
+            (inner_scope, [0, 1]),
+            (outer_scope, [256, 255]),
+            (outer_scope, [2, 3]),
+        ],
+    );
+    let checker = Checker::wire_fixture(&source, &image, &messages);
+    let initial = Context::new(&[]);
+    let mut needed = [0; 4];
+    let mut incoming = [1, 0, 0, 0];
+    assert_eq!(
+        checker.dependency_event(3, &mut needed, &mut incoming, &initial),
+        Err(outer_scope)
+    );
+    let excluded = initial.select(Selection {
+        scope: outer_scope,
+        arm: Arm::Right,
+    });
+    assert_eq!(
+        checker.dependency_event(3, &mut needed, &mut incoming, &excluded),
+        Ok(())
+    );
+    assert_eq!(needed, [0; 4]);
+    assert_eq!(incoming, [1, 0, 0, 0]);
+    let included = initial.select(Selection {
+        scope: outer_scope,
+        arm: Arm::Left,
+    });
+    assert_eq!(
+        checker.dependency_event(3, &mut needed, &mut incoming, &included),
+        Err(inner_scope)
+    );
+}
+
+#[test]
 fn indexed_uses_include_each_message_position_and_distinguish_components() {
     let key = EndpointKey {
         component: 1,
@@ -73,6 +225,175 @@ fn connected<const E: usize>(needed: &mut [u8; E], actors: &[u16; E]) {
             needed[event] = if seeds[root as usize] { 3 } else { 0 };
         }
     }
+}
+
+fn actor_domain_wire(from: u8, to: u8) -> Source<'static> {
+    Source::Send(Message {
+        from: EndpointKey {
+            component: 0,
+            role: from,
+        },
+        to: EndpointKey {
+            component: 0,
+            role: to,
+        },
+        label: 1,
+        payload: Payload::Wire { schema: 0 },
+    })
+}
+
+#[test]
+fn constant_actor_domain_uses_actual_operands_and_ignores_unused_choice_leaves() {
+    let leaf = actor_domain_wire(10, 11);
+    let source = Source::route(&leaf, &leaf, None);
+    let scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let image = ActorImage::<2, 1>::causal_fixture(&[[127, 0], [127, 127]], &[(scope, [255, 42])]);
+    let messages = wire_events::<2>(&source);
+    let checker = Checker::wire_fixture(&source, &image, &messages);
+    assert_eq!(checker.actor_bound, 256);
+    assert_eq!(checker.constant_actor_count, Some(2));
+    assert_eq!(&checker.actor_domain[..2], &[0, 127]);
+    assert_eq!(checker.side(0, 0, &Context::new(&[])), Ok(127));
+    assert_eq!(checker.side(0, 1, &Context::new(&[])), Ok(0));
+}
+
+#[test]
+fn constant_actor_domain_keeps_all_256_physical_actors() {
+    let one = actor_domain_wire(10, 11);
+    let two = Source::seq(&one, &one);
+    let four = Source::seq(&two, &two);
+    let eight = Source::seq(&four, &four);
+    let sixteen = Source::seq(&eight, &eight);
+    let thirty_two = Source::seq(&sixteen, &sixteen);
+    let sixty_four = Source::seq(&thirty_two, &thirty_two);
+    let source = Source::seq(&sixty_four, &sixty_four);
+    let pairs =
+        core::array::from_fn::<_, 128, _>(|event| [(2 * event) as u16, (2 * event + 1) as u16]);
+    let image = ActorImage::<128, 0>::causal_fixture(&pairs, &[]);
+    let messages = wire_events::<128>(&source);
+    let checker = Checker::wire_fixture(&source, &image, &messages);
+    assert_eq!(checker.actor_bound, 256);
+    assert_eq!(checker.constant_actor_count, Some(256));
+    assert_eq!(checker.actor_domain, ACTOR_ROOTS);
+}
+
+#[test]
+fn constant_actor_domain_falls_back_for_either_conditional_operand() {
+    let leaf = actor_domain_wire(10, 11);
+    let choice = Source::route(&leaf, &leaf, None);
+    let source = Source::seq(&choice, &leaf);
+    let scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let messages = wire_events::<3>(&source);
+    for conditional_side in 0..2 {
+        let mut pairs = [[0, 127], [0, 255], [17, 17]];
+        pairs[2][conditional_side] = 256;
+        let image = ActorImage::<3, 1>::causal_fixture(&pairs, &[(scope, [127, 255])]);
+        let checker = Checker::wire_fixture(&source, &image, &messages);
+        assert_eq!(checker.constant_actor_count, None);
+        assert_eq!(checker.actor_bound, 256);
+        assert_eq!(
+            checker.side(2, conditional_side, &Context::new(&[])),
+            Err(scope)
+        );
+        for (arm, actor) in [(Arm::Left, 127), (Arm::Right, 255)] {
+            let selections = [Selection { scope, arm }];
+            assert_eq!(
+                checker.side(2, conditional_side, &Context::new(&selections)),
+                Ok(actor)
+            );
+        }
+    }
+}
+
+#[test]
+fn constant_actor_domain_preserves_dense_results_and_complete_returned_forests() {
+    let left = actor_domain_wire(4, 5);
+    let right = actor_domain_wire(6, 7);
+    let tail = actor_domain_wire(8, 9);
+    let choice = Source::route(&left, &right, None);
+    let scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let physical = [0u16, 7, 127, 255];
+    let mut cases = 0;
+    for shape in 0..2 {
+        let source = pair(&choice, &tail, shape);
+        let messages = wire_events::<3>(&source);
+        for encoding in 0..256usize {
+            let pairs = [
+                [physical[encoding & 3], physical[(encoding >> 2) & 3]],
+                [physical[(encoding >> 4) & 3], physical[(encoding >> 6) & 3]],
+                [127, 255],
+            ];
+            let image = ActorImage::<3, 0>::causal_fixture(&pairs, &[]);
+            let sparse = Checker::wire_fixture(&source, &image, &messages);
+            let mut dense = Checker::wire_fixture(&source, &image, &messages);
+            dense.constant_actor_count = None;
+            for initial_unions in 0..=3 {
+                let mut initial_parents = ACTOR_ROOTS;
+                let mut initial_seeds = [false; ACTOR_COUNT];
+                for (event, pair) in pairs.iter().enumerate().take(initial_unions) {
+                    Checker::<3>::join_component(
+                        (&mut initial_parents, &mut initial_seeds),
+                        (pair[0] as u8, pair[1] as u8),
+                        event & 1 == 1,
+                    );
+                }
+                for role in [4, 6, 8, 10] {
+                    let key = EndpointKey { component: 0, role };
+                    for arm in [None, Some(Arm::Left), Some(Arm::Right)] {
+                        let selections = [Selection {
+                            scope,
+                            arm: arm.unwrap_or(Arm::Left),
+                        }];
+                        let path = Context::new(if arm.is_some() { &selections } else { &[] });
+                        let mut sparse_parents = initial_parents;
+                        let mut dense_parents = initial_parents;
+                        let mut sparse_seeds = initial_seeds;
+                        let mut dense_seeds = initial_seeds;
+                        let mut sparse_needed = [0; 3];
+                        let mut dense_needed = [0; 3];
+                        let mut sparse_actors = [0; 3];
+                        let mut dense_actors = [0; 3];
+                        let actual = sparse.origins_graph(
+                            (&source, 0),
+                            key,
+                            (&mut sparse_parents, &mut sparse_seeds),
+                            (&mut sparse_needed, &mut sparse_actors),
+                            &path,
+                        );
+                        let expected = dense.origins_graph(
+                            (&source, 0),
+                            key,
+                            (&mut dense_parents, &mut dense_seeds),
+                            (&mut dense_needed, &mut dense_actors),
+                            &path,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "shape={shape} graph={encoding} unions={initial_unions} key={role} arm={arm:?}"
+                        );
+                        assert_eq!(sparse_parents, dense_parents);
+                        assert_eq!(sparse_seeds, dense_seeds);
+                        assert_eq!(sparse_needed, dense_needed);
+                        assert_eq!(sparse_actors, dense_actors);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 24_576);
 }
 
 #[test]

@@ -171,7 +171,17 @@ pub(crate) const fn roll_reentry_endpoint_conflict<const E: usize>(
                     while low < eff_list.len() && outbound[sorted[low]] == key {
                         let later = sorted[low];
                         if paths.separation(head, later).is_none() {
-                            return Some((head, later));
+                            let excluded = match actors {
+                                Some(actors) => {
+                                    super::PositiveEntrySource::Lowered(eff_list, actors)
+                                        .witness(head, later)
+                                        .is_some()
+                                }
+                                None => false,
+                            };
+                            if !excluded {
+                                return Some((head, later));
+                            }
                         }
                         low += 1;
                     }

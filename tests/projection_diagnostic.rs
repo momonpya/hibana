@@ -24,7 +24,7 @@ fn co_resident_file_views_have_one_implicit_choice_owner() {
 }
 
 #[test]
-fn a_resolver_does_not_acquire_authority_over_other_co_resident_views() {
+fn co_resident_source_heads_share_one_dynamic_choice_owner() {
     use hibana::Endpoint;
     type FirstFile<'r> = Msg<1, Endpoint<'r, 9>>;
     type SecondFile<'r> = Msg<2, Endpoint<'r, 10>>;
@@ -42,10 +42,45 @@ fn a_resolver_does_not_acquire_authority_over_other_co_resident_views() {
         )
         .resolve::<8199>(),
     );
+    assert_eq!(g::diagnose(&source), None);
+    let _: RoleProgram<2> = project(&source);
+}
+
+#[test]
+fn a_nested_route_cannot_hide_a_parallel_head_with_another_owner() {
+    let source = g::route(
+        g::par(
+            g::route(
+                g::send::<0, 3, Msg<31, ()>>(),
+                g::send::<0, 3, Msg<32, ()>>(),
+            ),
+            g::send::<1, 4, Msg<33, ()>>(),
+        ),
+        g::send::<0, 3, Msg<34, ()>>(),
+    )
+    .resolve::<8200>();
     assert_eq!(
         g::diagnose(&source).unwrap().problem,
-        ProjectionProblem::RouteControllerMismatch,
-        "a resolver still requires one exact logical controlling view"
+        ProjectionProblem::RouteControllerMismatch
+    );
+}
+
+#[test]
+fn independently_owned_heads_do_not_share_a_dynamic_resolver() {
+    use hibana::Endpoint;
+    type FirstFile<'r> = Msg<1, Endpoint<'r, 9>>;
+    type SecondFile<'r> = Msg<2, Endpoint<'r, 10>>;
+    let source = g::seq(
+        g::par(g::send::<0, 2, FirstFile>(), g::send::<1, 3, SecondFile>()),
+        g::route(
+            g::send::<9, 0, Msg<3, u32>>(),
+            g::send::<10, 1, Msg<4, u32>>(),
+        )
+        .resolve::<8201>(),
+    );
+    assert_eq!(
+        g::diagnose(&source).unwrap().problem,
+        ProjectionProblem::RouteControllerMismatch
     );
 }
 

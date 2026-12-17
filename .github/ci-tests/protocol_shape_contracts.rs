@@ -256,6 +256,99 @@ pub(super) fn protocol(rank: usize) -> Protocol {
         owned,
     };
     let seq = |left, right| Protocol::Seq(Box::new(left), Box::new(right));
+    if rank == 46 {
+        // A restarted load is earlier than a completed, nonrepeating F choice.
+        // The later M child has a compact guard inside that choice. Include
+        // the parallel load join, nested Rate/M repeats, both outcome arms,
+        // reused public contracts and resumption alongside the continuation.
+        let rate = Protocol::Roll(Box::new(seq(message(0, 1, false), message(1, 0, false))));
+        let load = Protocol::Roll(Box::new(seq(
+            message(0, 1, false),
+            Protocol::Par(
+                Box::new(message(0, 2, false)),
+                Box::new(seq(rate, message(0, 1, false))),
+            ),
+        )));
+        let released = seq(
+            message(0, 1, false),
+            seq(
+                message(1, 0, false),
+                Protocol::Roll(Box::new(message(0, 1, false))),
+            ),
+        );
+        let closed = seq(message(0, 1, false), message(1, 0, false));
+        return seq(
+            load,
+            seq(
+                Protocol::Resolved(Box::new(released), Box::new(closed), 0),
+                message(0, 2, false),
+            ),
+        );
+    }
+    if rank == 45 {
+        // 15M: a real delegated guest has a resolved request/Exit fork. A
+        // declared inactive borrowed send must remain usable for the chosen
+        // continuation. Retain the independent holder view, repeated visits,
+        // contract aliases and the final return of the actual Endpoint.
+        let arm = || seq(message(3, 2, false), message(3, 2, false));
+        let requests = Protocol::Roll(Box::new(Protocol::Resolved(
+            Box::new(arm()),
+            Box::new(arm()),
+            0,
+        )));
+        return seq(
+            message(0, 1, true),
+            seq(
+                Protocol::Par(Box::new(requests), Box::new(message(1, 0, false))),
+                message(1, 0, true),
+            ),
+        );
+    }
+    if rank == 44 {
+        // 15M: after a declined outer visit, a completed publication group
+        // still exposes a child repeat. Its two-arm borrow must not hide the
+        // later three-arm group that returns the actual delegated FILE.
+        // The generated contract aliases and visit schedules cover both
+        // publication outcomes, the child choices, and their distinct visits.
+        let par = |left, right| Protocol::Par(Box::new(left), Box::new(right));
+        let route = |left, right| Protocol::Route(Box::new(left), Box::new(right));
+        let finish = || seq(message(3, 2, false), message(2, 1, false));
+        let update = seq(
+            message(3, 2, false),
+            seq(
+                route(message(2, 1, false), message(2, 1, false)),
+                message(2, 3, false),
+            ),
+        );
+        let authorized = seq(
+            message(2, 1, false),
+            par(
+                message(1, 0, false),
+                seq(
+                    message(2, 3, false),
+                    route(seq(Protocol::Roll(Box::new(update)), finish()), finish()),
+                ),
+            ),
+        );
+        let declined = seq(
+            message(2, 1, false),
+            par(message(1, 0, false), message(2, 3, false)),
+        );
+        let body = route(
+            seq(message(3, 2, false), route(authorized, declined)),
+            seq(finish(), message(1, 0, false)),
+        );
+        return seq(
+            message(0, 1, true),
+            seq(
+                Protocol::Roll(Box::new(body)),
+                par(
+                    message(1, 0, true),
+                    par(message(1, 2, false), message(1, 0, false)),
+                ),
+            ),
+        );
+    }
     if rank == 43 {
         // Before the holder sees the choice, its delegated view can wait for
         // the suffix: the skip arm never needs the optional operation on it.
@@ -1197,6 +1290,52 @@ pub(super) fn variants(source: &Protocol) -> Vec<(&'static str, Protocol)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_once_choice_has_nested_repeat_and_alongside_query_schedules() {
+        let mut source = protocol(46);
+        super::super::syntax::number(&mut source);
+        let variants = variants(&source);
+        assert!(variants.iter().any(|(name, _)| *name == "reuse-first"));
+        assert!(variants.iter().any(|(name, _)| *name == "reuse-last"));
+        for (_, source) in variants {
+            let plans =
+                super::super::plans::Plans::new(&source, super::super::plans::Coverage::Exhaustive);
+            assert!(plans.executions().any(|execution| {
+                let trace = execution.trace();
+                let count = |event| trace.messages.iter().filter(|(at, _)| *at == event).count();
+                count(0) == 2 && count(2) == 4 && count(5) == 1 && count(7) == 2
+            }));
+            let mut bytes = Vec::new();
+            plans.write_query_witnesses(0, &mut bytes).unwrap();
+            let proposals: Vec<super::super::witness::SourcePlan> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let sends = |plan: &super::super::witness::SourcePlan, event| {
+                plan.calls
+                    .iter()
+                    .filter(|call| call[2] == event && call[3] == 0)
+                    .count()
+            };
+            assert!(proposals.iter().any(|plan| sends(plan, 7) == 1));
+            assert!(proposals.iter().any(|plan| sends(plan, 7) == 3));
+            assert!(
+                proposals.iter().any(|plan| {
+                    plan.unfolding
+                        .iter()
+                        .any(|row| row[0] == 8 && row[1] == (1 << 13))
+                        && sends(plan, 0) == 3
+                        && sends(plan, 5) == 1
+                        && sends(plan, 7) == 2
+                }),
+                "source resumption proposals must preserve the once-F prefix and nested M repeat"
+            );
+            // These are proposed witnesses; the independent oracle/EPF still
+            // checks every candidate against the actual captured execution.
+        }
+    }
 
     #[test]
     fn the_returned_loan_has_a_retry_probe_for_every_contract_assignment() {

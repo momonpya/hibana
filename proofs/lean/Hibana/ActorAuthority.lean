@@ -1,4 +1,5 @@
 import Hibana.ActorRouting
+import Hibana.CoownedControllerHeads
 
 namespace Hibana
 
@@ -41,8 +42,8 @@ def sourceActorControllerPresent?
     | some (_, action) =>
         (action.side == .send || action.side == .local) && action.endpoint.role == controller)
 
-/-- Kernel entry additionally binds controller capability to its issued
-logical view. Co-residence at one actor does not grant this capability. -/
+/-- The singleton-view restriction remains a special case. The actual
+shared authority predicate additionally derives each head from source below. -/
 def controllerViewAllows (controller : Nat) (present : Bool) (view : Nat) : Bool :=
   present && controller == view
 
@@ -68,7 +69,8 @@ private def controllerRowMatches
 
 /-- Necessary controller authority translation check for exact owned images.
 It binds complete resolver identities and first-visible controller witnesses
-to source. Ingress, reentry, and transfer commit remain separate obligations. -/
+to source. This validates the canonical actor witness, not the full shared
+logical-view check. Ingress, reentry, and transfer commit remain separate obligations. -/
 def RustDescriptorImage.actorControllerCheck
     (image : RustDescriptorImage) (choreo : Choreo) : Bool :=
   image.actorRowsCheck choreo &&
@@ -85,8 +87,9 @@ def RustDescriptorImage.actorControllerCheck
     | _, _, _ => false
 
 /-- Every accepted first-visible controller witness has the source's exact
-resolver identity and agrees with source candidate actions. Any authorized
-view is that controller's logical role, regardless of its physical actor. -/
+resolver identity and agrees with source candidate actions. The singleton
+restriction still authorizes only its logical role; shared heads are checked
+by the source-derived predicate and the current actor owner separately. -/
 theorem accepted_actor_controllers_bind_source_authority
     {image : RustDescriptorImage} {choreo : Choreo}
     (accepted : image.actorControllerCheck choreo = true) :
@@ -147,5 +150,32 @@ theorem accepted_actor_controllers_bind_source_authority
                               · simpa only [same] using expectedAt
                               · intro view allowed
                                 exact controller_authority_belongs_to_its_logical_view allowed
+
+
+/-- Source membership is required in addition to the retained canonical actor
+witness. A co-resident actor or sequential suffix is not a source head. -/
+def sourceHeadControllerAllows (choreo : Choreo) (scope : Nat)
+    (present : Bool) (view : Nat) : Bool :=
+  present && CoownedController.scopeHeadView choreo scope view
+
+theorem shared_controller_authority_belongs_to_a_source_head
+    {choreo : Choreo} {scope view : Nat} {present : Bool}
+    (allowed : sourceHeadControllerAllows choreo scope present view = true) :
+    present = true ∧ ∃ site head,
+      CoownedController.sourceRouteSite? choreo scope = some site ∧
+      head ∈ site.heads ∧ head.endpoint.component = 0 ∧ head.endpoint.role = view ∧
+      (CoownedController.FirstSourceSend site.left site.start head ∨
+        CoownedController.FirstSourceSend site.right
+          (site.start + site.left.eventCount) head) := by
+  have parts := Bool.and_eq_true_iff.mp allowed
+  refine ⟨parts.1, ?_⟩
+  cases siteAt : CoownedController.sourceRouteSite? choreo scope with
+  | none => simp [CoownedController.scopeHeadView, siteAt] at parts
+  | some site =>
+      have found : site.hasHeadView view = true := by
+        simpa [CoownedController.scopeHeadView, siteAt] using parts.2
+      obtain ⟨head, member, component, role, structural⟩ :=
+        CoownedController.a_head_view_has_an_actual_structural_sender found
+      exact ⟨site, head, rfl, member, component, role, structural⟩
 
 end Hibana

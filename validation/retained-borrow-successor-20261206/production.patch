@@ -1,0 +1,60 @@
+diff --git a/src/global/typestate/cursor/parallel_reentry_tests.rs b/src/global/typestate/cursor/parallel_reentry_tests.rs
+index c75b5fe..957f8c2 100644
+--- a/src/global/typestate/cursor/parallel_reentry_tests.rs
++++ b/src/global/typestate/cursor/parallel_reentry_tests.rs
+@@ -410,8 +410,19 @@ fn check_retained_continuation<const ROLE: u8>(
+         }
+         assert_eq!(
+             cursor.retained_roll_continuation_after(candidate, 0..source_end),
+-            retained && ROLE == 1 && candidate == 2 && source_end == 2,
++            retained && candidate == 2 && source_end == 2,
+         );
++        if retained && ROLE == 0 && candidate == 2 && source_end == 2 {
++            // Borrow classification is direction independent. It must not
++            // let an actual outgoing continuation spend old completion on
++            // the unfinished current parallel visit.
++            let event = cursor.try_send_meta_at(candidate).unwrap();
++            assert!(
++                cursor
++                    .event_enabled(candidate, event.into(), &mut |_, _| None)
++                    .is_err()
++            );
++        }
+     });
+ }
+ 
+diff --git a/src/global/typestate/cursor/scope_route/roll/completion.rs b/src/global/typestate/cursor/scope_route/roll/completion.rs
+index d453e16..e6c154f 100644
+--- a/src/global/typestate/cursor/scope_route/roll/completion.rs
++++ b/src/global/typestate/cursor/scope_route/roll/completion.rs
+@@ -617,9 +617,12 @@ impl EventCursor {
+         retained_end.filter(|_| self.is_recv_at(target))
+     }
+ 
+-    /// An earlier completed visit can keep a later receive enabled while an
+-    /// inner parallel region runs in the current visit. The region must be
+-    /// wholly inside that retained roll; independent siblings remain required.
++    /// Classify a later operation for parallel borrowing, which performs no
++    /// send or receive. An earlier completed visit can leave a sequential
++    /// successor eligible while an inner parallel region runs again. The
++    /// region must be wholly inside the retained roll; independent siblings
++    /// remain required. Actual operation admission, including outgoing
++    /// prerequisites from the current visit, is unchanged.
+     pub(crate) fn retained_roll_continuation_after(
+         &self,
+         index: usize,
+@@ -628,12 +631,10 @@ impl EventCursor {
+         if source.start >= source.end {
+             return false;
+         }
+-        let Some((event, direction)) = self.machine().event_program().operation_at(index) else {
++        let Some((event, _)) = self.machine().event_program().operation_at(index) else {
+             return false;
+         };
+-        if direction != crate::global::role_program::RoleLocalDirection::Recv
+-            || !self.has_retained_roll_completion()
+-        {
++        if !self.has_retained_roll_completion() {
+             return false;
+         }
+         let program = self.program_ref();

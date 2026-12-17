@@ -1,4 +1,6 @@
+#[cfg(not(miri))]
 use super::proof_snapshot::{actor_snapshot, observation_source, preview_query_work, view_tag};
+#[cfg(not(miri))]
 use crate::{
     g,
     global::compiled::images::RoleDescriptorRef,

@@ -432,6 +432,12 @@ fn run(root: &Path, output: &Path, size: usize) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|argument| argument == "--measure") {
+        if args.len() < 4 || args[2] != "--" {
+            return Err("usage: protocol-shape-runs --measure OUTPUT -- COMMAND [ARG...]".into());
+        }
+        std::process::exit(measure(Path::new(&args[1]), &args[3..])?);
+    }
     if args.len() != 2 && args.len() != 3 {
         return Err("usage: protocol-shape-runs CORE OUTPUT [SCRIPTS_PER_PROCESS]".into());
     }
@@ -445,9 +451,49 @@ fn main() -> Result<()> {
     run(Path::new(&args[0]), Path::new(&args[1]), size)
 }
 
+// Recovery hosts need not install /usr/bin/time. This fallback records only
+// actual elapsed time, like compile.time/execute.time above; it never invents
+// CPU measurements or changes the command, environment, streams or exit code.
+fn measure(output: &Path, command: &[std::ffi::OsString]) -> Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    let (program, arguments) = command.split_first().ok_or("missing measured command")?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)?;
+    let start = Instant::now();
+    let status = Command::new(program).args(arguments).status()?;
+    writeln!(file, "real {}", start.elapsed().as_secs_f64())?;
+    file.flush()?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_preserves_failure_and_does_not_overwrite_evidence() {
+        let root = env::temp_dir().join(format!("hibana-shape-timing-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let output = root.join("failed.time");
+        let command = ["sh", "-c", "exit 37"].map(std::ffi::OsString::from);
+        assert_eq!(measure(&output, &command).unwrap(), 37);
+        let original = fs::read_to_string(&output).unwrap();
+        let seconds = original
+            .strip_prefix("real ")
+            .unwrap()
+            .trim()
+            .parse::<f64>()
+            .unwrap();
+        assert!(seconds.is_finite() && seconds >= 0.0);
+        assert!(measure(&output, &command).is_err());
+        assert_eq!(fs::read_to_string(&output).unwrap(), original);
+        assert!(measure(&root.join("empty.time"), &[]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn compiler_transcript_requires_unique_binaries_from_the_selected_source() {

@@ -49,6 +49,7 @@ pub(crate) struct CompiledProgramRef {
     source_order: BlobPtr,
     pub(super) resolver_index: BlobPtr,
     source_scopes: u16,
+    has_nullable_roll: bool,
     // Independent facts of the checked, contiguous ownership tail.
     actor_binding_start: u16,
     actor_decisions: u16,
@@ -102,6 +103,7 @@ impl CompiledProgramRef {
             source_order: BlobPtr::from_array(bytes, 0),
             resolver_index: BlobPtr::from_array(bytes, 0),
             source_scopes: 0,
+            has_nullable_roll: false,
             actor_binding_start: 0,
             actor_decisions: 0,
         };
@@ -121,6 +123,10 @@ impl CompiledProgramRef {
             crate::invariant();
         };
         image.source_scopes = scopes as u16;
+        // The full layout pass above checked every marker scope. Compute this
+        // immutable same-image fact before publication; NullablePresenceFact
+        // relates it to the original query, including constructor rejection.
+        image.has_nullable_roll = image.scan_source_has_nullable_roll();
         let len = if scopes == 0 {
             0
         } else {

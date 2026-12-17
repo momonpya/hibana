@@ -84,11 +84,7 @@ pub(crate) const fn projection_diagnostic<const E: usize>(
                 DiagnosticRange { start: a, end: b },
                 DiagnosticRange { start: c, end: d },
             ]);
-            let owners = if scope_has_dynamic_resolver(eff_list, marker.scope_id) {
-                None
-            } else {
-                actors
-            };
+            let owners = actors;
             let controller = match first_visible_controller(eff_list, (a, b), owners)
                 .merge(first_visible_controller(eff_list, (c, d), owners))
                 .unique()

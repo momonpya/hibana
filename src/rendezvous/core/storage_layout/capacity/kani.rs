@@ -67,7 +67,8 @@ fn endpoint_membership_seal_is_published_and_idempotent() {
     match state.seal_membership() {
         Some(sealed) => {
             assert!(state.is_published());
-            assert!(sealed == EndpointLeaseState::MembershipSealed);
+            assert!(sealed.without_wake() == EndpointLeaseState::MembershipSealed);
+            assert!(sealed.has_pending_wake() == state.has_pending_wake());
             assert!(sealed.is_published());
             assert!(sealed.is_membership_sealed());
             assert!(sealed.seal_membership() == Some(sealed));
@@ -82,10 +83,11 @@ fn endpoint_operation_and_nested_scratch_transitions_are_exact() {
     let actor: crate::rendezvous::core::EndpointLeaseId = kani::any();
 
     let operation = state.begin_endpoint_operation(actor);
-    assert!(operation.is_some() == (state == RendezvousAccessState::Available));
+    assert!(operation.is_some() == state.is_available());
     if let Some(active) = operation {
-        assert!(active == RendezvousAccessState::EndpointOperation(actor));
-        assert!(active.finish_endpoint_operation(actor) == Some(RendezvousAccessState::Available));
+        assert!(active.without_wake() == RendezvousAccessState::EndpointOperation(actor));
+        assert!(active.has_pending_wake() == state.has_pending_wake());
+        assert!(active.finish_endpoint_operation(actor) == Some(state));
         assert!(
             active
                 .finish_endpoint_operation(crate::rendezvous::core::EndpointLeaseId(
@@ -99,15 +101,16 @@ fn endpoint_operation_and_nested_scratch_transitions_are_exact() {
     assert!(
         scratch.is_some()
             == matches!(
-                state,
+                state.without_wake(),
                 RendezvousAccessState::Available | RendezvousAccessState::EndpointOperation(_)
             )
     );
     if let Some((leased, restore)) = scratch {
         assert!(leased.finish_scratch() == Some(restore));
-        if let RendezvousAccessState::EndpointOperation(owner) = state {
-            assert!(leased == RendezvousAccessState::EndpointScratchLease(owner));
-            assert!(restore == RendezvousAccessState::EndpointOperation(owner));
+        if let RendezvousAccessState::EndpointOperation(owner) = state.without_wake() {
+            assert!(leased.without_wake() == RendezvousAccessState::EndpointScratchLease(owner));
+            assert!(restore == state);
+            assert!(leased.has_pending_wake() == state.has_pending_wake());
         }
     }
 }

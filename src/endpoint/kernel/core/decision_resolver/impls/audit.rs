@@ -5,6 +5,7 @@ use crate::session::cluster::core::DecisionArm;
 const RESOLVER_AUDIT_LEFT: u8 = 0;
 const RESOLVER_AUDIT_RIGHT: u8 = 1;
 const RESOLVER_AUDIT_REJECT: u8 = 0xff;
+const RESOLVER_AUDIT_UNAVAILABLE: u8 = 0xfe;
 
 #[inline]
 const fn resolver_audit_result(arm: DecisionArm) -> u8 {
@@ -36,6 +37,14 @@ where
         arm: DecisionArm,
     ) {
         self.emit_dynamic_resolver_audit(scope_id, resolver_id, resolver_audit_result(arm));
+    }
+
+    pub(in crate::endpoint::kernel) fn emit_dynamic_resolver_unavailable_audit(
+        &self,
+        scope_id: ScopeId,
+        resolver_id: u16,
+    ) {
+        self.emit_dynamic_resolver_audit(scope_id, resolver_id, RESOLVER_AUDIT_UNAVAILABLE);
     }
 
     pub(in crate::endpoint::kernel) fn emit_dynamic_resolver_reject_audit(

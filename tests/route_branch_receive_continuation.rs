@@ -1,6 +1,8 @@
 mod common;
 #[path = "../examples/support/in_process.rs"]
 pub mod in_process;
+#[path = "route_branch_receive_continuation/sparse_operation_wake.rs"]
+mod sparse_operation_wake;
 
 use common::TestTransport;
 use core::{cell::Cell, future::poll_fn, pin::pin, task::Poll};

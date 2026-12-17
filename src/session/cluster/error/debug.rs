@@ -17,6 +17,9 @@ impl fmt::Display for ClusterError {
                 write!(f, "session-membership-sealed {}", sid)
             }
             Self::ResourceExhausted { resource } => write!(f, "exhausted {}", resource.as_str()),
+            Self::ResolverUnavailable { resolver_id } => {
+                write!(f, "resolver-unavailable {}", resolver_id)
+            }
             Self::ResolverReject { resolver_id } => {
                 write!(f, "resolver-reject {}", resolver_id)
             }

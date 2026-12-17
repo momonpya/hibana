@@ -19,6 +19,7 @@ mod composed;
 mod conditional_controller;
 mod control_return_tail;
 mod controller_columns;
+mod coowned_controller;
 mod distributed_source;
 mod elastic_continuation;
 mod entry_image;
@@ -52,6 +53,7 @@ mod reentry_columns;
 #[cfg(not(miri))]
 mod reentry_commit;
 mod reentry_parallel;
+mod retained_continuation;
 mod retirement;
 mod return_reentry;
 mod roll_exit;

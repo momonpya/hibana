@@ -218,6 +218,47 @@ impl<'p, 'r, const ROLE: u8> EndpointBorrow<'p, 'r, ROLE> {
         super::futures::OfferFuture::new(OperationTarget::parallel(&mut self.borrowed))
     }
 
+    /// Preview an arriving input in this fragment, as with
+    /// [`Endpoint::offer_incoming`]. All fragment and source checks still apply.
+    pub fn offer_incoming<'e>(
+        &'e mut self,
+    ) -> impl core::future::Future<Output = Result<RouteBranch<'e, 'r, ROLE>, EndpointError>> + 'e
+    where
+        'r: 'e,
+    {
+        super::futures::OfferFuture::incoming(OperationTarget::parallel(&mut self.borrowed))
+    }
+
+    /// Wait for a listed incoming contract in this genuine fragment, as with
+    /// [`Endpoint::offer_incoming_for`]. The fragment, source, frame and custody
+    /// checks are unchanged; other inputs remain available on their own lanes.
+    pub fn offer_incoming_for<'e, Messages>(
+        &'e mut self,
+    ) -> impl core::future::Future<Output = Result<RouteBranch<'e, 'r, ROLE>, EndpointError>> + 'e
+    where
+        Messages: super::MessageSet + 'e,
+        'r: 'e,
+    {
+        super::futures::OfferFuture::incoming_for::<Messages>(OperationTarget::parallel(
+            &mut self.borrowed,
+        ))
+    }
+
+    /// Wait for an interested input in this genuine fragment, as with
+    /// [`Endpoint::offer_incoming_except`]. Exclusion never expands the fragment
+    /// or changes its source, frame or custody checks.
+    pub fn offer_incoming_except<'e, Messages>(
+        &'e mut self,
+    ) -> impl core::future::Future<Output = Result<RouteBranch<'e, 'r, ROLE>, EndpointError>> + 'e
+    where
+        Messages: super::MessageSet + 'e,
+        'r: 'e,
+    {
+        super::futures::OfferFuture::incoming_except::<Messages>(OperationTarget::parallel(
+            &mut self.borrowed,
+        ))
+    }
+
     /// Borrow a nested parallel phase using the same rules as [`Endpoint::par`].
     pub fn par<'e, const N: usize>(
         &'e mut self,

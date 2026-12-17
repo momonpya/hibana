@@ -250,6 +250,16 @@ pub(crate) struct PackedRollScopeRow {
 }
 
 impl PackedRollScopeRow {
+    // This field contains a local ordinal plus immutable source metadata,
+    // not the encoded ScopeId. The ScopeId's reserved bits stay unchanged.
+    const ALLOWS_EMPTY: u16 = crate::global::const_dsl::ScopeId::LOCAL_CAPACITY;
+    const ORDINAL_MASK: u16 = Self::ALLOWS_EMPTY - 1;
+    const VALID_MASK: u16 = Self::ALLOWS_EMPTY | Self::ORDINAL_MASK;
+
+    pub(crate) const fn valid_scope_raw(raw: u16) -> bool {
+        raw & !Self::VALID_MASK == 0
+    }
+
     #[inline(always)]
     pub(crate) const fn new(
         scope: crate::global::const_dsl::ScopeId,
@@ -278,6 +288,19 @@ impl PackedRollScopeRow {
             event_row: PackedLaneRange::from_raw(event_row_raw),
             retirement,
         }
+    }
+
+    pub(crate) const fn with_allows_empty(mut self, allows_empty: bool) -> Self {
+        if allows_empty {
+            self.scope |= Self::ALLOWS_EMPTY;
+        } else {
+            self.scope &= Self::ORDINAL_MASK;
+        }
+        self
+    }
+
+    pub(crate) const fn allows_empty(self) -> bool {
+        !self.is_empty() && self.scope & Self::ALLOWS_EMPTY != 0
     }
 
     pub(crate) const fn with_retirement(mut self, transfer: u16, witness: u16) -> Self {
@@ -320,7 +343,10 @@ impl PackedRollScopeRow {
         if self.is_empty() {
             crate::invariant();
         }
-        crate::global::const_dsl::ScopeId::roll_scope(self.scope)
+        if !Self::valid_scope_raw(self.scope) {
+            crate::invariant();
+        }
+        crate::global::const_dsl::ScopeId::roll_scope(self.scope & Self::ORDINAL_MASK)
     }
 
     #[inline(always)]

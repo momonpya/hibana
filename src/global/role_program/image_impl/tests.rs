@@ -460,7 +460,8 @@ static ROLL_SCOPE_WITH_EMPTY_EVENT_BYTES: [u8; BLOB_LEN] = roll_scope_bytes(0, u
 static ROLL_SCOPE_WITH_OUT_OF_BOUNDS_EVENT_BYTES: [u8; BLOB_LEN] = roll_scope_bytes(0, 1);
 static NON_ROUTE_SCOPE_BYTES: [u8; BLOB_LEN] = route_scope_bytes(ScopeId::roll_scope(0).raw());
 static ROUTE_SCOPE_OUT_OF_RANGE_BYTES: [u8; BLOB_LEN] = route_scope_bytes(0x8000);
-static ROLL_SCOPE_OUT_OF_RANGE_BYTES: [u8; BLOB_LEN] = roll_scope_bytes(ScopeId::LOCAL_CAPACITY, 1);
+static ROLL_SCOPE_OUT_OF_RANGE_BYTES: [u8; BLOB_LEN] =
+    roll_scope_bytes(ScopeId::LOCAL_CAPACITY * 2, 1);
 static EVENT_WITH_INVALID_FLAGS_BYTES: [u8; BLOB_LEN] = event_bytes(u16::MAX, u16::MAX, 6);
 static EVENT_WITH_OUT_OF_DOMAIN_INDEX_BYTES: [u8; BLOB_LEN] =
     event_header_bytes(u16::MAX, u16::MAX);

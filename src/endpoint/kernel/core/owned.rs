@@ -95,7 +95,25 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         &self,
         event: Option<CommitEventRow>,
     ) -> Result<Option<crate::global::const_dsl::ScopeId>, EventAdmissionError> {
+        self.preflight_nullable_event(event)?;
         let Some(scope) = self.prepared_body_reentry_scope(event) else {
+            if self.context.program.source_has_nullable_roll()
+                && let Some(event) = event
+                && let Some(index) = self
+                    .progress
+                    .cursor
+                    .node_index_for_relocatable_step(event.progress_step())
+            {
+                for scope in self
+                    .progress
+                    .cursor
+                    .nullable_first_entry_scopes(index, &mut |scope| {
+                        self.selected_arm_for_scope(scope)
+                    })
+                {
+                    self.preflight_entry_views_at(scope, Some(event), Some(index), false)?;
+                }
+            }
             return Ok(None);
         };
         let entry = event.and_then(|event| {
@@ -110,6 +128,23 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         {
             return Err(EventAdmissionError::Invariant);
         }
+        self.preflight_entry_views_at(scope, event, entry, true)?;
+        Ok(Some(scope))
+    }
+
+    /// First nullable entry shares the immutable owner/receipt and affine
+    /// checks without clearing a body, advancing an epoch or granting credit.
+    pub(super) fn preflight_entry_views_at(
+        &self,
+        scope: crate::global::const_dsl::ScopeId,
+        event: Option<CommitEventRow>,
+        entry: Option<usize>,
+        resetting: bool,
+    ) -> Result<(), EventAdmissionError> {
+        if resetting && event.is_some_and(|event| self.nullable_source_cut_obstructs(scope, event))
+        {
+            return Err(EventAdmissionError::EntryViewUnavailable);
+        }
         // SAFETY: the current kernel retains this pinned actor allocation.
         let actor = unsafe {
             self.public_header
@@ -117,6 +152,26 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 .cast::<ResidentActor<'r, T>>()
                 .as_ref()
         };
+        if let Some(event) = event {
+            let index = event.eff_index().dense_ordinal();
+            let atom = self.context.program.event_atom_at(index);
+            if atom.from == self.public_header.role()
+                && matches!(atom.payload, EventPayload::Wire(_))
+                && let Some([sender, receiver]) = self.context.program.actor_binding_at(index)
+                && sender == self.progress.cursor.role() as u16
+                && receiver < 256
+                && sender != receiver
+                && actor
+                    .views
+                    .get(atom.to)
+                    .is_some_and(|view| view.public_header.generation() != 0)
+            {
+                // This old source origin names a foreign receiver, but its
+                // actual affine view is now local. A later return or a new
+                // receipt may make another attempt available; no state changes.
+                return Err(EventAdmissionError::EntryViewUnavailable);
+            }
+        }
         let sent = event.and_then(|event| {
             let atom = self
                 .context
@@ -134,15 +189,28 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             .cursor
             .roll_entry_views(scope)
             .ok_or(EventAdmissionError::Invariant)?;
-        let mut verdict = Ok(Some(scope));
+        let mut verdict = Ok(());
         for (role, owner, receipts) in rows {
+            if !resetting
+                && event.is_some_and(|event| {
+                    self.context.program.source_roll_entry_excludes_role(
+                        scope,
+                        event.eff_index().dense_ordinal(),
+                        role,
+                    )
+                })
+            {
+                continue;
+            }
             // A retained independent child keeps its current visit and owner.
             // Only the operations actually restarted need their entry owners.
-            if entry.is_some_and(|entry| {
-                self.progress
-                    .cursor
-                    .roll_reentry_preserves_view(scope, role, entry)
-            }) {
+            if resetting
+                && entry.is_some_and(|entry| {
+                    self.progress
+                        .cursor
+                        .roll_reentry_preserves_view(scope, role, entry)
+                })
+            {
                 continue;
             }
             let view = actor.views.get(role);

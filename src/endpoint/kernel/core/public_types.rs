@@ -85,7 +85,13 @@ impl<'r> ResidentOperation<'r> {
 
 impl<'r, T: Transport + 'r> ResidentView<'r, T> {
     pub(crate) fn operation(&self, lane: usize) -> Option<&ResidentOperation<'r>> {
-        self.operations.as_slice().get(self.lanes.slot(lane)?)
+        self.operation_at_slot(self.lanes.slot(lane)?)
+    }
+
+    /// Dense resident allocation index, independent of gaps in wire lanes.
+    /// Callback-driven walks can reload one slot without retaining an iterator.
+    pub(crate) fn operation_at_slot(&self, slot: usize) -> Option<&ResidentOperation<'r>> {
+        self.operations.as_slice().get(slot)
     }
 
     pub(crate) fn operations(&self) -> impl Iterator<Item = &ResidentOperation<'r>> {
@@ -142,6 +148,7 @@ impl<'r, T: Transport + 'r> ActorViews<'r, T> {
 /// Pinned run identity and shared rendezvous access, independent of cursor mutation.
 pub(crate) struct ActorContext<'r, T: Transport + 'r> {
     pub(crate) program: &'static crate::global::compiled::images::CompiledProgramRef,
+    pub(in crate::endpoint::kernel) source_queries: super::source_queries::SourceQueryCache,
     pub(crate) sid: SessionId,
     pub(crate) public_rv: RendezvousId,
     pub(crate) public_slot: EndpointLeaseId,

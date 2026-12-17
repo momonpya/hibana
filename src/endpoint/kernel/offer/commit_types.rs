@@ -52,8 +52,8 @@ pub(crate) struct BranchMeta {
     /// Branch first-step category.
     pub(crate) kind: BranchKind,
     /// A route decision exists only for operations materialized through a route.
-    /// An enabled ordinary receive carries its exact event, without inventing
-    /// a route or granting any additional progress authority.
+    /// An enabled ordinary receive or affine Endpoint transfer carries its
+    /// exact event, without inventing a route or granting progress authority.
     pub(in crate::endpoint::kernel) choice: Option<BranchChoice>,
 }
 

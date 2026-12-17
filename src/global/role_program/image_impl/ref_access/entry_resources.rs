@@ -111,7 +111,9 @@ impl RoleImageRef {
         let mut marker = 0;
         let mut previous = None;
         while marker < self.program.source_scope_marker_count() {
-            let Some((scope, start, end)) = self.program.source_roll_at(marker) else {
+            let Some((scope, start, end, allows_empty)) =
+                self.program.source_roll_at_with_empty(marker)
+            else {
                 marker += 1;
                 continue;
             };
@@ -126,6 +128,7 @@ impl RoleImageRef {
                 None => invalid_resident_descriptor(),
             };
             if !row.scope().same(scope)
+                || row.allows_empty() != allows_empty
                 || row.event_row().start() != first
                 || row.event_row().end() != finish
             {
@@ -319,5 +322,185 @@ impl RoleImageRef {
             return None;
         }
         None
+    }
+}
+
+// Diagnostic-only copy; original independent roll predicate above is unchanged.
+#[cfg(all(hibana_profile, any(unix, windows)))]
+impl RoleImageRef {
+    pub(super) fn profile_validate_roll_projection<const E: usize>(
+        &self,
+        rows: &ValidationRows<E>,
+    ) {
+        extern crate std;
+        let preparation = std::time::Instant::now();
+        let owned = self.program.actor_binding_at(0).is_some();
+        if !owned && self.columns.roll_entry_view_count != 0 {
+            invalid_resident_descriptor();
+        }
+        let mut resources = [0u8; 32];
+        let mut resource_count = 0;
+        let mut transfers = [0u16; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY];
+        let mut transfer_count = 0;
+        let mut event = 0;
+        while owned && event < self.program.columns.atom_count() {
+            if let Some(role) = self.program.event_endpoint(event) {
+                let byte = &mut resources[role as usize / 8];
+                let bit = 1 << (role % 8);
+                if *byte & bit == 0 {
+                    *byte |= bit;
+                    resource_count += 1;
+                }
+                transfers[transfer_count] = event as u16;
+                transfer_count += 1;
+            }
+            event += 1;
+        }
+        let transfers = transfers.split_at(transfer_count).0;
+        std::eprintln!(
+            "IMAGE129 role={} roll_prepare_ns={} resources={} transfers={}",
+            self.role,
+            preparation.elapsed().as_nanos(),
+            resource_count,
+            transfer_count
+        );
+        let mut expected = 0;
+        let mut slot = 0;
+        let mut marker = 0;
+        let mut previous = None;
+        while marker < self.program.source_scope_marker_count() {
+            let Some((scope, start, end, allows_empty)) =
+                self.program.source_roll_at_with_empty(marker)
+            else {
+                marker += 1;
+                continue;
+            };
+            marker += 1;
+            let first = rows.bound(start);
+            let finish = rows.bound(end);
+            if first == finish {
+                continue;
+            }
+            let row_start = std::time::Instant::now();
+            let row = match self.roll_scope_row(slot) {
+                Some(row) => row,
+                None => invalid_resident_descriptor(),
+            };
+            if !row.scope().same(scope)
+                || row.allows_empty() != allows_empty
+                || row.event_row().start() != first
+                || row.event_row().end() != finish
+            {
+                invalid_resident_descriptor();
+            }
+            let retirement_start = std::time::Instant::now();
+            if let Some((transfer, witness)) = row.retirement() {
+                let witness = witness as usize;
+                if witness < finish
+                    || witness >= rows.len
+                    || !matches!(
+                        rows.directions[witness],
+                        super::super::super::RoleLocalDirection::Recv
+                    )
+                {
+                    invalid_resident_descriptor();
+                }
+                let event = rows.effects[witness] as usize;
+                let transfer = transfer as usize;
+                if transfer > event {
+                    invalid_resident_descriptor();
+                }
+                let Some(resource) = self.program.event_endpoint(transfer) else {
+                    invalid_resident_descriptor();
+                };
+                let bounds = (start, end);
+                let Some(entry) = super::super::retirement::permanent_entry_owner(
+                    self.program,
+                    bounds,
+                    resource,
+                    transfers,
+                ) else {
+                    invalid_resident_descriptor();
+                };
+                let Some(before) = super::super::retirement::receipt(
+                    self.program,
+                    (scope, bounds, transfer, entry),
+                    (self.role, event + 1),
+                ) else {
+                    invalid_resident_descriptor();
+                };
+                if !self
+                    .program
+                    .source_mandatory_in_context((start, end), event)
+                    || !(before == event || self.program.source_precedes(before, event))
+                {
+                    invalid_resident_descriptor();
+                }
+            }
+            let retirement_ns = retirement_start.elapsed().as_nanos();
+            if let Some(prior) = previous
+                && prior >= scope.local_ordinal()
+            {
+                invalid_resident_descriptor();
+            }
+            previous = Some(scope.local_ordinal());
+            slot += 1;
+            if !owned {
+                continue;
+            }
+            let range = self.roll_entry_range(slot - 1);
+            if range.start() != expected {
+                invalid_resident_descriptor();
+            }
+            // One resource already needs only one source walk. Keep that
+            // path free of the multi-resource collector's workspace.
+            let owner_start = std::time::Instant::now();
+            let entries = if resource_count > 1 {
+                Some(self.source_entry_owners(rows, start, end, &resources, resource_count))
+            } else {
+                None
+            };
+            let owner_ns = owner_start.elapsed().as_nanos();
+            let mut resource = 0;
+            while resource <= self.program.facts.max_role as usize {
+                if resources[resource / 8] & (1 << (resource % 8)) != 0
+                    && let Some(owner) = match &entries {
+                        Some(entries) => entries[resource],
+                        None => self.source_entry_owner(rows, start, end, resource as u8),
+                    }
+                {
+                    if expected >= range.end() {
+                        invalid_resident_descriptor();
+                    }
+                    let (actual_resource, actual_owner) = self.roll_entry_view(expected);
+                    if actual_resource != resource as u8 || actual_owner != owner {
+                        invalid_resident_descriptor();
+                    }
+                    expected += 1;
+                }
+                resource += 1;
+            }
+            if expected != range.end() {
+                invalid_resident_descriptor();
+            }
+            std::eprintln!(
+                "IMAGE129 role={} roll={} start={} end={} local={} entries={} retirement={} retirement_ns={} owner_ns={} row_ns={}",
+                self.role,
+                scope.local_ordinal(),
+                start,
+                end,
+                finish - first,
+                range.len(),
+                row.retirement().is_some(),
+                retirement_ns,
+                owner_ns,
+                row_start.elapsed().as_nanos()
+            );
+        }
+        if slot != self.columns.roll_scopes.len as usize
+            || expected != self.columns.roll_entry_view_count as usize
+        {
+            invalid_resident_descriptor();
+        }
     }
 }

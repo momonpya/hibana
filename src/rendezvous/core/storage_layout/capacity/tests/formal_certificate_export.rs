@@ -25,7 +25,9 @@ fn allocator_snapshot_source(
             crate::rendezvous::core::EndpointLeaseState::Vacant => 0,
             crate::rendezvous::core::EndpointLeaseState::Reserved => 1,
             crate::rendezvous::core::EndpointLeaseState::Published
-            | crate::rendezvous::core::EndpointLeaseState::MembershipSealed => 2,
+            | crate::rendezvous::core::EndpointLeaseState::MembershipSealed
+            | crate::rendezvous::core::EndpointLeaseState::PublishedWake
+            | crate::rendezvous::core::EndpointLeaseState::MembershipSealedWake => 2,
         };
         slots.push(format!(
             "    {{ generation := {}, session := {}, role := {}, offset := {}, bytes := {}, state := {state} }}",

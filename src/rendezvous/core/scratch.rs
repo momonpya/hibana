@@ -8,19 +8,15 @@ impl<'rv, 'cfg: 'rv, T: Transport> Rendezvous<'rv, 'cfg, T> {
     }
 
     pub(crate) fn require_access_barrier(&self) {
-        match self.access_state.get() {
-            RendezvousAccessState::RegistryLease
-            | RendezvousAccessState::ScratchLease
-            | RendezvousAccessState::EndpointOperation(_)
-            | RendezvousAccessState::EndpointScratchLease(_) => {}
-            RendezvousAccessState::Available => crate::invariant(),
+        if self.access_state.get().is_available() {
+            crate::invariant();
         }
     }
 
     fn require_scratch_lease(&self, lease: &ScratchLease<'_>) {
         if !lease.authorizes(&self.access_state)
             || !matches!(
-                self.access_state.get(),
+                self.access_state.get().without_wake(),
                 RendezvousAccessState::ScratchLease
                     | RendezvousAccessState::EndpointScratchLease(_)
             )

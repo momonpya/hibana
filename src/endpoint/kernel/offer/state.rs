@@ -174,6 +174,17 @@ pub(crate) struct OfferState<'r> {
 }
 
 impl<'r> OfferState<'r> {
+    /// Read-only ingress observation. An empty parked offer has no accepted
+    /// frame and must not reserve a resource against an independent request.
+    pub(in crate::endpoint::kernel) fn has_staged_transport(&self) -> bool {
+        match &self.execution {
+            OfferExecution::Uninitialized => false,
+            OfferExecution::Selecting { ingress, .. } => ingress.has_transport(),
+            OfferExecution::Collecting { stage, .. } => stage.ingress.has_transport(),
+            OfferExecution::Resolving { stage, .. } => stage.ingress.has_transport(),
+        }
+    }
+
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {

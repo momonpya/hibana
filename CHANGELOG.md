@@ -28,8 +28,24 @@
   number of independent fragments, such as
   `let [mut left, mut right] = endpoint.par()?;`. The executor can poll both
   fragments concurrently. The parent endpoint remains borrowed until they end.
+- Dynamic resolver choices across distinct delegated source heads with one
+  exact current actor. A shared holder does not grant one Endpoint permission
+  to send or receive through another logical view.
+- An initial ordinary Wire request can retain its Future while an independent
+  coowned source head executes the selected arm of a repeated resolver choice.
+  The selected arm must exclude the waiting Endpoint entirely. Existing
+  single-view, committed-choice and owned-input rejection boundaries remain.
 
 ### Fixed
+
+- Rechecked current source predecessors before an outgoing operation reuses
+  a completed continuation after an earlier roll restarts. A compact join may
+  remain complete while a fresh prerequisite is pending. The original Future
+  now waits for those actual prerequisites; retained receives and independent
+  parallel source events keep their existing authority.
+- Included every outer parallel entry when deriving a route's choosing actor,
+  including a parallel sibling of a nested route. Unequal current owners can
+  no longer be hidden by visiting the inner route first.
 
 - Separated each transport call's handle borrow from the lifetime of storage
   inside its `Tx` or `Rx`. Safe transport implementations can be polled repeatedly

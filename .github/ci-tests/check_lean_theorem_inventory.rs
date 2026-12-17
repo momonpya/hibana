@@ -93,7 +93,7 @@ fn validate_environment(output: &str, theorems: &Names) -> AuditResult<()> {
         .collect();
     same_inventory("Lean environment theorem", &actual, &expected)
 }
-fn validate_static_axioms(output: &str, theorems: &Names, counts: [usize; 3]) -> AuditResult<()> {
+fn validate_static_axioms(output: &str, theorems: &Names, counts: [usize; 4]) -> AuditResult<()> {
     let expected = theorems.iter().map(|n| format!("Hibana.{n}")).collect();
     let parsed = parse_axioms(output)?;
     same_inventory(
@@ -101,7 +101,7 @@ fn validate_static_axioms(output: &str, theorems: &Names, counts: [usize; 3]) ->
         &parsed.keys().cloned().collect(),
         &expected,
     )?;
-    let mut actual = [0; 3];
+    let mut actual = [0; 4];
     for (theorem, axioms) in parsed {
         let mut normalized = Names::new();
         for axiom in axioms {
@@ -119,6 +119,8 @@ fn validate_static_axioms(output: &str, theorems: &Names, counts: [usize; 3]) ->
             actual[1] += 1;
         } else if normalized.is_empty() {
             actual[2] += 1;
+        } else if normalized == names(&["Quot.sound"]) {
+            actual[3] += 1;
         } else {
             return Err(format!(
                 "static theorem {theorem} has an unexpected allowed axiom set: {normalized:?}"
@@ -136,7 +138,7 @@ fn check_static(
     root: &Path,
     snapshot: &Path,
     count: usize,
-    counts: [usize; 3],
+    counts: [usize; 4],
     write: bool,
 ) -> AuditResult<()> {
     let declared = validate_source(root)?;
@@ -372,12 +374,18 @@ end Hibana"#;
         .collect::<String>();
     validate_environment(&env, &expected)?;
     let output = "'Hibana.plain' depends on axioms: [propext, Quot.sound.{u}]\n'Hibana.unicode_一意?' depends on axioms: [propext]\n'Hibana.punctuation!'' does not depend on any axioms\n'Hibana.equivalent_name' does not depend on any axioms\n";
-    validate_static_axioms(output, &expected, [1, 1, 2])?;
+    validate_static_axioms(output, &expected, [1, 1, 2, 0])?;
+    let quotient = "'Hibana.quotient' depends on axioms: [Quot.sound.{u}]\n";
+    validate_static_axioms(quotient, &names(&["quotient"]), [0, 0, 0, 1])?;
+    require(
+        validate_static_axioms(quotient, &names(&["quotient"]), [0, 0, 1, 0]).is_err(),
+        "accepted changed quotient-only closure count",
+    )?;
     require(
         validate_static_axioms(
             "'Hibana.plain' depends on axioms: [Classical.choice]\n",
             &names(&["plain"]),
-            [0, 0, 1],
+            [0, 0, 1, 0],
         )
         .is_err(),
         "accepted forbidden axiom",
@@ -461,18 +469,18 @@ fn main_result(args: &[String]) -> AuditResult<i32> {
             self_test()?;
             println!("Lean theorem inventory self-test passed");
         }
-        [mode, root, snapshot, total, both, propext, free]
+        [mode, root, snapshot, total, both, propext, free, quot]
             if mode == "--static" || mode == "--write-static" =>
         {
             check_static(
                 Path::new(root),
                 Path::new(snapshot),
                 count(total)?,
-                [count(both)?, count(propext)?, count(free)?],
+                [count(both)?, count(propext)?, count(free)?, count(quot)?],
                 mode == "--write-static",
             )?;
             println!(
-                "Lean static theorem audit passed theorems={total} both={both} propext={propext} free={free}"
+                "Lean static theorem audit passed theorems={total} both={both} propext={propext} free={free} quot={quot}"
             );
         }
         [mode, root, snapshot, total]
@@ -492,7 +500,7 @@ fn main_result(args: &[String]) -> AuditResult<i32> {
         }
         _ => {
             eprintln!(
-                "usage: check-lean-theorem-inventory --self-test | --static|--write-static PROOF_DIR SNAPSHOT EXPECTED_COUNT EXPECTED_BOTH EXPECTED_PROPEXT EXPECTED_FREE | --example-types|--write-example-types PROOF_DIR SNAPSHOT EXPECTED_COUNT"
+                "usage: check-lean-theorem-inventory --self-test | --static|--write-static PROOF_DIR SNAPSHOT EXPECTED_COUNT EXPECTED_BOTH EXPECTED_PROPEXT EXPECTED_FREE EXPECTED_QUOT_ONLY | --example-types|--write-example-types PROOF_DIR SNAPSHOT EXPECTED_COUNT"
             );
             return Ok(2);
         }

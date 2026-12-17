@@ -32,6 +32,9 @@ pub(crate) struct MessageSelector<'borrow> {
     pub(crate) label: u8,
     pub(crate) payload_kind: crate::eff::EventPayload,
     pub(crate) borrowed: OperationBorrow<'borrow>,
+    /// A source-bound permanent entry departure, sampled under the current
+    /// actor lease. It excludes only that old head; it grants no readiness.
+    pub(crate) excluded_entry: Option<&'borrow dyn Fn(usize) -> bool>,
 }
 
 impl MessageSelector<'_> {
@@ -44,6 +47,7 @@ impl MessageSelector<'_> {
                 fragment: None,
                 peers: None,
             },
+            excluded_entry: None,
         }
     }
 }

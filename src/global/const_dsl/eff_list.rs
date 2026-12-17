@@ -190,23 +190,33 @@ impl<const E: usize> EffList<E> {
     }
 
     pub(crate) const fn push_roll_scope_mut(&mut self, scope: ScopeId, start: usize, end: usize) {
+        self.push_roll_scope_with_minimum_mut(scope, start, end, 1);
+    }
+
+    pub(crate) const fn push_roll_scope_with_minimum_mut(
+        &mut self,
+        scope: ScopeId,
+        start: usize,
+        end: usize,
+        minimum: u8,
+    ) {
         if !matches!(scope.kind(), Some(ScopeKind::Roll)) || start >= end || end > self.len {
             panic!("roll scope requires a non-empty body");
         }
-        self.insert_scope_marker_mut(ScopeMarker::new(
-            start,
-            end,
-            scope,
-            ScopeEvent::roll_enter(),
-            ReentryMark::SinglePass,
-        ));
-        self.insert_scope_marker_mut(ScopeMarker::new(
-            end,
-            end,
-            scope,
-            ScopeEvent::Exit,
-            ReentryMark::SinglePass,
-        ));
+        self.insert_scope_marker_mut(
+            ScopeMarker::new(
+                start,
+                end,
+                scope,
+                ScopeEvent::roll_enter(),
+                ReentryMark::SinglePass,
+            )
+            .with_roll_minimum(minimum),
+        );
+        self.insert_scope_marker_mut(
+            ScopeMarker::new(end, end, scope, ScopeEvent::Exit, ReentryMark::SinglePass)
+                .with_roll_minimum(minimum),
+        );
     }
 
     pub(crate) const fn push_route_resolver_mut(&mut self, scope: ScopeId, resolver_id: u16) {

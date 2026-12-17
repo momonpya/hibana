@@ -1156,6 +1156,13 @@ def rebaseControlSource
   scopeBudget := source.scopeBudget
 }
 
+/-- The immutable controller byte is the lexical first source sender.
+Exact shared authority is checked separately against all source heads. -/
+def Choreo.canonicalFirstSender : Choreo → Nat
+  | .send sender _ _ _ => sender
+  | .seq left _ | .par left _ | .route _ left _ => left.canonicalFirstSender
+  | .roll body => body.canonicalFirstSender
+
 def canonicalControlSource : Choreo -> CanonicalControlSource
   | .send _ _ _ _ => {
       resolvers := []
@@ -1209,15 +1216,14 @@ def canonicalControlSource : Choreo -> CanonicalControlSource
       let exitedRight := insertScopeMarker
         { offset := left.eventCount + right.eventCount,
           scope := 0, tag := 2 } enteredRight
-      let controller := uniqueController
-        ((left.firstVisibleSenders ++ right.firstVisibleSenders).eraseDups)
+      let controller := left.canonicalFirstSender
       {
         resolvers := {
           scope := 0
           authority
-          controller
-          leftParticipants := canonicalParticipants left.participants
-          rightParticipants := canonicalParticipants right.participants
+          controller := some controller
+          leftParticipants := canonicalParticipants (controller :: left.participants)
+          rightParticipants := canonicalParticipants (controller :: right.participants)
         } ::
           (leftSource.resolvers ++ rightSource.resolvers)
         markers := exitedRight

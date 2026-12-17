@@ -92,7 +92,7 @@ impl<'r, const ROLE: u8> Endpoint<'r, ROLE> {
     }
 
     #[inline]
-    /// Preview a protocol choice or incoming operation without advancing it.
+    /// Preview a protocol choice, input or affine transfer without advancing it.
     ///
     /// Returns a [`RouteBranch`] whose
     /// [`RouteBranch::label`] identifies the previewed operation. After a branch
@@ -100,6 +100,10 @@ impl<'r, const ROLE: u8> Endpoint<'r, ROLE> {
     /// Dropping the future before completion leaves endpoint progress unchanged.
     /// An enabled ordinary input can also be previewed, including a roll's
     /// next visit or its continuation. Such an input makes no route decision.
+    /// An enabled ordinary Endpoint transfer can also be previewed. Its typed
+    /// [`RouteBranch::send`] still needs the actual owned Endpoint value and
+    /// rechecks its source and custody. The preview does not reserve that value.
+    /// An ordinary wire output must be sent explicitly with its actual data.
     /// Use [`Endpoint::recv`] when the expected message is known.
     /// Choices resolved by the application require a registered resolver.
     ///
@@ -112,6 +116,103 @@ impl<'r, const ROLE: u8> Endpoint<'r, ROLE> {
         Output = core::result::Result<RouteBranch<'e, 'r, ROLE>, EndpointError>,
     > + 'e {
         OfferFuture::new(super::target::OperationTarget::new(self))
+    }
+
+    #[inline]
+    /// Preview inputs and source-enabled outputs with the exact message types in `Messages`.
+    ///
+    /// Keeps incoming operations, affine outputs, local actions and terminal
+    /// arms supported by [`Endpoint::offer`]. Wire outputs require a listed
+    /// label and payload schema, including outputs exposed by an already
+    /// resolved route. `Messages` is one message type or a sealed tuple of
+    /// message types. An empty tuple omits all unframed wire output previews.
+    /// The original source and resolver still determine each route arm;
+    /// interest cannot select a different arm. This lets actual output data
+    /// remain pending while independent inputs and available outputs proceed.
+    ///
+    /// Interest does not create a frame, advance progress, satisfy a predecessor,
+    /// or supply a payload. [`RouteBranch::send`] still requires the real typed
+    /// argument and rechecks the current source, borrow and custody conditions.
+    /// Preview order among independently enabled operations is unspecified.
+    pub fn offer_with_send<'e, Messages>(
+        &'e mut self,
+    ) -> impl core::future::Future<
+        Output = core::result::Result<RouteBranch<'e, 'r, ROLE>, EndpointError>,
+    > + 'e
+    where
+        Messages: super::MessageSet + 'e,
+    {
+        OfferFuture::with_send::<Messages>(super::target::OperationTarget::new(self))
+    }
+
+    #[inline]
+    /// Preview an actually arriving protocol input without advancing it.
+    ///
+    /// Uses the same source, ownership, frame and predecessor checks as
+    /// [`Endpoint::offer`], but does not select an outgoing operation or resolve
+    /// a choice without incoming evidence. This lets one data owner wait for
+    /// another input while it retains an unanswered request and its own queue.
+    /// Pending and cancellation retain the ordinary offer contract.
+    ///
+    /// The returned branch is a transport receive, including an Endpoint
+    /// transfer. Local actions and terminal arms require [`Endpoint::offer`].
+    /// An already parked outgoing/local/terminal preview is incompatible with
+    /// this operation and produces the usual protocol-invariant failure.
+    pub fn offer_incoming<'e>(
+        &'e mut self,
+    ) -> impl core::future::Future<
+        Output = core::result::Result<RouteBranch<'e, 'r, ROLE>, EndpointError>,
+    > + 'e {
+        OfferFuture::incoming(super::target::OperationTarget::new(self))
+    }
+
+    /// Wait for an incoming operation with one of the exact contracts in `Messages`.
+    ///
+    /// Uses the same source, custody, frame, predecessor and borrow checks as
+    /// [`Endpoint::offer_incoming`]. The sealed set narrows this wait's interest;
+    /// it grants no operation. Unlisted inputs remain on their original lanes
+    /// for later receives, even when already observed. Outgoing, local and
+    /// terminal operations are not selected. Pending cancellation preserves
+    /// the ordinary offer contract. An empty set has no interested input.
+    ///
+    /// `Messages` is one message type or a sealed tuple. Matching includes the
+    /// logical label and exact payload schema. This is the complement of
+    /// [`Endpoint::offer_incoming_except`]'s exclusion set, with the same handling
+    /// of an incompatible already parked preview.
+    pub fn offer_incoming_for<'e, Messages>(
+        &'e mut self,
+    ) -> impl core::future::Future<
+        Output = core::result::Result<RouteBranch<'e, 'r, ROLE>, EndpointError>,
+    > + 'e
+    where
+        Messages: super::MessageSet + 'e,
+    {
+        OfferFuture::incoming_for::<Messages>(super::target::OperationTarget::new(self))
+    }
+
+    /// Wait for an incoming operation except the exact message types in `Messages`.
+    ///
+    /// Uses the same source, custody, frame, predecessor and borrow checks as
+    /// [`Endpoint::offer_incoming`]. The sealed set narrows only this wait's
+    /// interest. An excluded input is not received, decoded or committed;
+    /// any observed preamble is retained on its original lane while independent
+    /// interested inputs remain polled. Later typed receives or offers can
+    /// consume that same input normally. An empty tuple preserves incoming-only
+    /// behavior. Pending cancellation keeps the ordinary offer contract.
+    ///
+    /// Exclusion compares both the label and payload schema. It cannot select
+    /// outgoing/local/terminal operations or authorize an effect. An incompatible
+    /// already parked route preview is a protocol-invariant error, as with
+    /// incoming-only offers; this operation does not undo a prior preview.
+    pub fn offer_incoming_except<'e, Messages>(
+        &'e mut self,
+    ) -> impl core::future::Future<
+        Output = core::result::Result<RouteBranch<'e, 'r, ROLE>, EndpointError>,
+    > + 'e
+    where
+        Messages: super::MessageSet + 'e,
+    {
+        OfferFuture::incoming_except::<Messages>(super::target::OperationTarget::new(self))
     }
 }
 
@@ -127,6 +228,18 @@ impl<'e, 'r, const ROLE: u8, D> super::target::OperationTarget<'e, 'r, ROLE, D> 
     #[inline]
     fn erased_ptr(&self) -> core::ptr::NonNull<()> {
         self.parts().0.cast()
+    }
+
+    #[inline]
+    pub(super) fn preview_payload(
+        &self,
+        effect: crate::eff::EffIndex,
+        label: u8,
+    ) -> Option<crate::eff::EventPayload> {
+        // SAFETY: the target retains its Endpoint or parallel arm's exclusive
+        // borrow and pinned actor. This private accessor reads only the same
+        // immutable compiled program, without entering a mutable kernel lease.
+        unsafe { (self.ops().preview_payload)(self.erased_ptr(), effect, label) }
     }
 
     #[inline]
@@ -270,10 +383,14 @@ impl<'e, 'r, const ROLE: u8, D: Copy> super::target::OperationTarget<'e, 'r, ROL
     }
 
     #[inline]
-    pub(super) fn poll_offer(&mut self, cx: &mut Context<'_>) -> Poll<RecvResult<u8>> {
+    pub(super) fn poll_offer(
+        &mut self,
+        mode: super::OfferMode,
+        cx: &mut Context<'_>,
+    ) -> Poll<RecvResult<super::public_types::PreviewMessage>> {
         self.poll_at_boundary(false, |ops, ptr, handle, out| {
             // SAFETY: the live operation target and output slot span this call.
-            unsafe { (ops.poll_offer)(ptr, handle, cx, out) }
+            unsafe { (ops.poll_offer)(ptr, handle, mode, cx, out) }
         })
     }
 

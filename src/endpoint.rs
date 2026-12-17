@@ -30,6 +30,7 @@ mod branch;
 pub(crate) mod carrier;
 mod error;
 mod futures;
+mod interest;
 /// Endpoint kernel implementation.
 pub(crate) mod kernel;
 mod ops;
@@ -70,7 +71,54 @@ mod transfer;
 
 pub use self::error::EndpointError;
 pub(crate) use self::error::{EndpointOp, RecvError, RecvResult, SendError, SendResult};
+pub use self::interest::MessageSet;
 pub use self::parallel::EndpointBorrow;
 pub use self::peers::EndpointPeers;
 pub use self::public_types::{Endpoint, RouteBranch};
 pub use self::send::SendRequest;
+
+/// Selection interest of one public offer future, never event authority.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OfferMode {
+    All,
+    Incoming,
+    IncomingExcept(fn(u8, crate::eff::EventPayload) -> bool),
+    WithSend(fn(u8, crate::eff::EventPayload) -> bool),
+}
+
+impl OfferMode {
+    pub(crate) const fn incoming_only(self) -> bool {
+        matches!(self, Self::Incoming | Self::IncomingExcept(_))
+    }
+
+    /// A sealed, pure contract matcher; it neither reads nor changes progress.
+    pub(crate) fn excludes(self, label: u8, payload: crate::eff::EventPayload) -> bool {
+        match self {
+            Self::IncomingExcept(matches) => matches(label, payload),
+            Self::All | Self::Incoming | Self::WithSend(_) => false,
+        }
+    }
+
+    /// An additive selection interest, never source or payload authority.
+    pub(crate) fn allows_ordinary_send(self, label: u8, payload: crate::eff::EventPayload) -> bool {
+        match self {
+            Self::Incoming | Self::IncomingExcept(_) => false,
+            Self::All => matches!(payload, crate::eff::EventPayload::Endpoint(_)),
+            Self::WithSend(matches) => {
+                matches!(payload, crate::eff::EventPayload::Endpoint(_)) || matches(label, payload)
+            }
+        }
+    }
+
+    /// Typed interest also applies after the original route has resolved.
+    /// The unrestricted and incoming paths retain their existing behavior;
+    /// no matcher can select a different route or grant an event.
+    pub(crate) fn allows_resolved_send(self, label: u8, payload: crate::eff::EventPayload) -> bool {
+        match self {
+            Self::WithSend(matches) => {
+                matches!(payload, crate::eff::EventPayload::Endpoint(_)) || matches(label, payload)
+            }
+            Self::All | Self::Incoming | Self::IncomingExcept(_) => true,
+        }
+    }
+}

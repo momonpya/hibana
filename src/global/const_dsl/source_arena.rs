@@ -9,6 +9,7 @@ pub(crate) struct ScopeMarker {
     pub(crate) scope_id: ScopeId,
     pub(crate) event: ScopeEvent,
     pub(crate) reentry: ReentryMark,
+    roll_allows_empty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -141,7 +142,25 @@ impl ScopeMarker {
             scope_id,
             event,
             reentry,
+            roll_allows_empty: false,
         }
+    }
+
+    /// Immutable source minimum, present on both markers of a Roll. This is
+    /// separate from ScopeId and from actual repeated-visit progress.
+    pub(crate) const fn with_roll_minimum(mut self, minimum: u8) -> Self {
+        if minimum > 1
+            || !matches!(self.scope_id.kind(), Some(super::ScopeKind::Roll))
+            || !(self.event.is_roll_enter() || matches!(self.event, ScopeEvent::Exit))
+        {
+            panic!("invalid source roll minimum");
+        }
+        self.roll_allows_empty = minimum == 0;
+        self
+    }
+
+    pub(crate) const fn roll_allows_empty(self) -> bool {
+        self.roll_allows_empty
     }
 
     #[inline(always)]

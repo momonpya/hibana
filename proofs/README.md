@@ -825,3 +825,15 @@ and runtime. The compiled schedule oracle is an executable test. The
 The separate implementation checks under [`checks/`](checks/README.md) print
 their own dependencies. Some use Lean's `Classical.choice`, such as the
 [lowest-bit proof](checks/runtime/pending-events/Scan.lean).
+
+
+## Foreign receiver restoration certificate
+
+The [all-raw restoration chain](supplemental/foreign-receiver/README.md) proves
+the sufficient source, FIFO, affine custody and required-return retirement
+conditions used by the foreign wire origin certificate. Its 16 exact modules
+and 132 public claims have a separate strict inventory and use the same
+whole-module zero-compiled-axiom auditor as the other implementation proofs.
+`check_implementation_proofs.sh` invokes this chain. The existing static model
+inventory is unchanged; `foreign_receiver_restoration` supplies 13 public
+constructor/runtime regressions, including the four focused runtime Miri cuts.

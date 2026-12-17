@@ -407,3 +407,381 @@ fn composition_lane_summaries_match_scans_with_empty_arms_and_word_boundaries() 
     }
     assert_eq!(walks, 576);
 }
+// Append to global/role_program/image_impl/projection/dependency/tests.rs.
+// These exercise the complete cursor, including lane-summary propagation;
+// they do not call or duplicate the repair condition itself.
+
+#[test]
+fn locally_empty_join_retains_its_adjacent_source_prefix() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+    use crate::global::const_dsl::ReentryMark;
+
+    // prefix; par(route(work; reply, skip), independent); continuation.
+    // Actor1 has four rows. The skipped arm and independent peer contain
+    // no actor1 row, so the middle can be locally empty on a valid path.
+    let mut source = EffList::<13>::new_partitioned(6, 7, 0);
+    for (event, (from, to, lane)) in [
+        (0, 1, 1),
+        (2, 1, 0),
+        (1, 2, 0),
+        (2, 3, 0),
+        (2, 4, 1),
+        (2, 1, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        source.push_event_mut(EffAtom {
+            from,
+            to,
+            label: event as u8,
+            lane,
+            payload: EventPayload::Wire(0),
+            origin: EventOrigin::User,
+        });
+    }
+    source.push_parallel_scope_mut(ScopeId::parallel(0), 1, 4, 5);
+    source.push_route_scope_mut(ScopeId::route(1), 1, 3, 4, ReentryMark::SinglePass);
+    let scopes = ScopeFacts::new(&source);
+    let rows = crate::global::role_program::RoleLocalRows::new(&source, 1);
+    let mut cursor = DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&rows));
+    let mut last = PackedLocalDependency::none();
+    for (row, event) in [0, 1, 2, 5].into_iter().enumerate() {
+        last = cursor.next(event, source.atom_at(event).lane, row);
+    }
+    let dependency = last
+        .to_dependency(4)
+        .expect("continuation must retain its prefix");
+    assert_eq!((dependency.start(), dependency.end()), (0, 3));
+    assert!(matches!(
+        dependency.conflict(),
+        LocalConflict::Unconditional
+    ));
+
+    // Check all completion cuts on both selected alternatives. In particular,
+    // the skip alternative cannot admit continuation while row0 is incomplete.
+    for work_selected in [false, true] {
+        let active = [true, work_selected, work_selected, true];
+        for mask in 0u8..16 {
+            let done = |row: usize| mask & (1 << row) != 0;
+            let admitted =
+                (dependency.start()..dependency.end()).all(|row| !active[row] || done(row));
+            let source_requires = done(0) && (!work_selected || (done(1) && done(2)));
+            assert_eq!(
+                admitted, source_requires,
+                "selected={work_selected}, mask={mask}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inherited_join_prefix_never_absorbs_a_prior_parallel_sibling() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+
+    // prefix; par(independent, seq(par(left, right), continuation)).
+    // The outer input belongs to a different marker, and a sibling row lies
+    // between that prefix and the nested join. It must remain independent.
+    let mut source = EffList::<11>::new_partitioned(5, 6, 0);
+    for (event, lane) in [3, 2, 0, 1, 0].into_iter().enumerate() {
+        source.push_event_mut(EffAtom {
+            from: [0, 2, 3, 4, 5][event],
+            to: 1,
+            label: event as u8,
+            lane,
+            payload: EventPayload::Wire(0),
+            origin: EventOrigin::User,
+        });
+    }
+    source.push_parallel_scope_mut(ScopeId::parallel(0), 1, 2, 5);
+    source.push_parallel_scope_mut(ScopeId::parallel(1), 2, 3, 4);
+    let scopes = ScopeFacts::new(&source);
+    let rows = crate::global::role_program::RoleLocalRows::new(&source, 1);
+    let mut cursor = DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&rows));
+    let mut last = PackedLocalDependency::none();
+    for event in 0..5 {
+        last = cursor.next(event, source.atom_at(event).lane, event);
+    }
+    let dependency = last.to_dependency(5).unwrap();
+    assert_eq!((dependency.start(), dependency.end()), (2, 4));
+    // This is a valid cut: prefix and both inner rows are complete while the
+    // outer left sibling is still pending. The right continuation is enabled.
+    let done = [true, false, true, true, false];
+    assert!((dependency.start()..dependency.end()).all(|row| done[row]));
+}
+
+#[test]
+fn adjacent_unconditional_outer_prefix_preserves_source_admission() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+
+    // prefix; par(seq(par(left, right), continuation), independent).
+    // The adjacent inherited prefix belongs to the outer marker. Both guards
+    // are unconditional, so adding this already mandatory prefix must leave
+    // admission at source-closed cuts unchanged and keep the sibling free.
+    let mut source = EffList::<11>::new_partitioned(5, 6, 0);
+    for (event, lane) in [3, 0, 1, 0, 2].into_iter().enumerate() {
+        source.push_event_mut(EffAtom {
+            from: [0, 3, 4, 5, 2][event],
+            to: 1,
+            label: event as u8,
+            lane,
+            payload: EventPayload::Wire(0),
+            origin: EventOrigin::User,
+        });
+    }
+    source.push_parallel_scope_mut(ScopeId::parallel(0), 1, 4, 5);
+    source.push_parallel_scope_mut(ScopeId::parallel(1), 1, 2, 3);
+    let scopes = ScopeFacts::new(&source);
+    let rows = crate::global::role_program::RoleLocalRows::new(&source, 1);
+    let mut cursor = DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&rows));
+    let mut continuation = PackedLocalDependency::none();
+    for event in 0..4 {
+        continuation = cursor.next(event, source.atom_at(event).lane, event);
+    }
+    let dependency = continuation.to_dependency(5).unwrap();
+    // The join retains its input, but the unchanged candidate ranking can
+    // still choose the outer marker's [1,3) at the next cross-lane step.
+    // Both inner rows require the prefix, so compare admission at every
+    // source-closed cut rather than require one packed representation.
+    assert!(matches!(
+        dependency.conflict(),
+        LocalConflict::Unconditional
+    ));
+    for mask in 0u8..32 {
+        let done = |row: usize| mask & (1 << row) != 0;
+        // Every inner/sibling operation follows the source prefix. The
+        // continuation itself follows both inner operations.
+        if ((done(1) || done(2) || done(4)) && !done(0)) || (done(3) && !(done(1) && done(2))) {
+            continue;
+        }
+        let admitted = (dependency.start()..dependency.end()).all(done);
+        assert_eq!(admitted, done(1) && done(2), "mask={mask}");
+    }
+    let sibling = cursor
+        .next(4, source.atom_at(4).lane, 4)
+        .to_dependency(5)
+        .unwrap();
+    assert_eq!((sibling.start(), sibling.end()), (0, 1));
+}
+
+#[test]
+fn equal_conditional_guards_on_different_markers_keep_the_original_join() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+    use crate::global::const_dsl::ReentryMark;
+
+    // route(prefix; par(seq(par(left, right), continuation), independent), skip).
+    // The inherited and nested candidates have the same conditional guard,
+    // but different markers. The new rule must not alias conditional scopes.
+    let mut source = EffList::<16>::new_partitioned(6, 10, 0);
+    for (event, (from, to, lane)) in [
+        (0, 1, 3),
+        (3, 1, 0),
+        (4, 1, 1),
+        (5, 1, 0),
+        (2, 1, 2),
+        (0, 6, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        source.push_event_mut(EffAtom {
+            from,
+            to,
+            label: event as u8,
+            lane,
+            payload: EventPayload::Wire(0),
+            origin: EventOrigin::User,
+        });
+    }
+    let route = ScopeId::route(0);
+    source.push_route_scope_mut(route, 0, 5, 6, ReentryMark::SinglePass);
+    source.push_parallel_scope_mut(ScopeId::parallel(1), 1, 4, 5);
+    source.push_parallel_scope_mut(ScopeId::parallel(2), 1, 2, 3);
+    let scopes = ScopeFacts::new(&source);
+    let rows = crate::global::role_program::RoleLocalRows::new(&source, 1);
+    let mut cursor = DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&rows));
+    let mut continuation = PackedLocalDependency::none();
+    for event in 0..4 {
+        continuation = cursor.next(event, source.atom_at(event).lane, event);
+    }
+    let dependency = continuation.to_dependency(5).unwrap();
+    assert_eq!((dependency.start(), dependency.end()), (1, 3));
+    assert_eq!(
+        dependency.conflict(),
+        LocalConflict::RouteArm {
+            scope: route,
+            arm: 0
+        }
+    );
+    let sibling = cursor
+        .next(4, source.atom_at(4).lane, 4)
+        .to_dependency(5)
+        .unwrap();
+    assert_eq!((sibling.start(), sibling.end()), (0, 1));
+    assert_eq!(
+        sibling.conflict(),
+        LocalConflict::RouteArm {
+            scope: route,
+            arm: 0
+        }
+    );
+}
+
+#[test]
+fn guarded_join_retains_unconditional_input_under_the_same_selected_arm() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+    use crate::global::const_dsl::ReentryMark;
+
+    // prefix;
+    // par(route(seq(route(work; reply, local_skip), target), outer_skip), sibling);
+    // exterior.
+    // Both skips have no actor1 row. The inner joined candidate is guarded by
+    // the existing outer arm but inherits an unconditional prefix. There is
+    // no selected intermediate actor1 row to carry that prefix transitively.
+    let mut source = EffList::<19>::new_partitioned(8, 11, 0);
+    for (event, (from, to, lane)) in [
+        (0, 1, 3),
+        (2, 1, 0),
+        (1, 2, 0),
+        (2, 3, 0),
+        (2, 1, 0),
+        (2, 4, 0),
+        (5, 1, 2),
+        (6, 1, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        source.push_event_mut(EffAtom {
+            from,
+            to,
+            label: event as u8,
+            lane,
+            payload: EventPayload::Wire(0),
+            origin: EventOrigin::User,
+        });
+    }
+    let outer = ScopeId::route(1);
+    source.push_parallel_scope_mut(ScopeId::parallel(0), 1, 6, 7);
+    source.push_route_scope_mut(outer, 1, 5, 6, ReentryMark::SinglePass);
+    source.push_route_scope_mut(ScopeId::route(2), 1, 3, 4, ReentryMark::SinglePass);
+    let scopes = ScopeFacts::new(&source);
+    let rows = crate::global::role_program::RoleLocalRows::new(&source, 1);
+    let mut cursor = DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&rows));
+    let mut dependencies = [PackedLocalDependency::none(); 6];
+    for (row, event) in [0, 1, 2, 4, 6, 7].into_iter().enumerate() {
+        dependencies[row] = cursor.next(event, source.atom_at(event).lane, row);
+    }
+    let target = dependencies[3].to_dependency(6).unwrap();
+    assert_eq!((target.start(), target.end()), (0, 3));
+    assert_eq!(
+        target.conflict(),
+        LocalConflict::RouteArm {
+            scope: outer,
+            arm: 0
+        }
+    );
+    let sibling = dependencies[4].to_dependency(6).unwrap();
+    assert_eq!((sibling.start(), sibling.end()), (0, 1));
+    assert_eq!(sibling.conflict(), LocalConflict::Unconditional);
+    let exterior = dependencies[5].to_dependency(6).unwrap();
+    assert_eq!(exterior.conflict(), LocalConflict::Unconditional);
+
+    // This checks the candidate obligations, not route resolution itself.
+    // An unresolved or unselected outer arm imposes no guarded obligation;
+    // the saved sibling/exterior prefix remains unconditional independently.
+    let mut checked = 0;
+    for selected_outer in [None, Some(0u8), Some(1)] {
+        for selected_inner in [None, Some(0u8), Some(1)] {
+            let outer_active = selected_outer == Some(0);
+            let work_active = outer_active && selected_inner == Some(0);
+            let active = [true, work_active, work_active, outer_active, true, true];
+            for mask in 0u8..64 {
+                let done = |row: usize| mask & (1 << row) != 0;
+                let target_satisfied = !outer_active
+                    || (target.start()..target.end()).all(|row| !active[row] || done(row));
+                assert_eq!(
+                    target_satisfied,
+                    !outer_active || (done(0) && (!work_active || (done(1) && done(2))))
+                );
+                let sibling_satisfied = (sibling.start()..sibling.end()).all(done);
+                assert_eq!(sibling_satisfied, done(0));
+                let exterior_satisfied =
+                    (exterior.start()..exterior.end()).all(|row| !active[row] || done(row));
+                assert_eq!(
+                    exterior_satisfied,
+                    done(0)
+                        && done(4)
+                        && (!outer_active || done(3))
+                        && (!work_active || (done(1) && done(2)))
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 576);
+}
+
+#[test]
+fn guarded_join_does_not_bridge_an_independent_sibling_gap() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+    use crate::global::const_dsl::ReentryMark;
+
+    // prefix; par(sibling, route(seq(par(left, right), target), skip)).
+    // The saved prefix is unconditional and the inner join is guarded, but
+    // the independently unfinished sibling lies between their local ranges.
+    let mut source = EffList::<16>::new_partitioned(6, 10, 0);
+    for (event, (from, to, lane)) in [
+        (0, 1, 3),
+        (2, 1, 2),
+        (3, 1, 0),
+        (4, 1, 1),
+        (5, 1, 0),
+        (5, 6, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        source.push_event_mut(EffAtom {
+            from,
+            to,
+            label: event as u8,
+            lane,
+            payload: EventPayload::Wire(0),
+            origin: EventOrigin::User,
+        });
+    }
+    let route = ScopeId::route(1);
+    source.push_parallel_scope_mut(ScopeId::parallel(0), 1, 2, 6);
+    source.push_route_scope_mut(route, 2, 5, 6, ReentryMark::SinglePass);
+    source.push_parallel_scope_mut(ScopeId::parallel(2), 2, 3, 4);
+    let scopes = ScopeFacts::new(&source);
+    assert_eq!(
+        scopes.conflict(ScopeId::parallel(2)),
+        LocalConflict::RouteArm {
+            scope: route,
+            arm: 0
+        }
+    );
+    let rows = crate::global::role_program::RoleLocalRows::new(&source, 1);
+    let mut cursor = DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&rows));
+    let mut last = PackedLocalDependency::none();
+    for event in 0..5 {
+        last = cursor.next(event, source.atom_at(event).lane, event);
+    }
+    let target = last.to_dependency(5).unwrap();
+    assert_eq!((target.start(), target.end()), (2, 4));
+    // Crossing from the right lane restores the enclosing input context.
+    // The unchanged end/marker ranking chooses that unconditional [2,4)
+    // candidate over the inner guarded [2,4), without including the gap.
+    assert_eq!(target.conflict(), LocalConflict::Unconditional);
+    for mask in 0u8..32 {
+        let done = |row: usize| mask & (1 << row) != 0;
+        if ((done(1) || done(2) || done(3)) && !done(0)) || (done(4) && !(done(2) && done(3))) {
+            continue;
+        }
+        assert_eq!((target.start()..target.end()).all(done), done(2) && done(3));
+    }
+    let done = [true, false, true, true, false];
+    assert!((target.start()..target.end()).all(|row| done[row]));
+}

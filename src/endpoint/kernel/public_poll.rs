@@ -65,10 +65,56 @@ where
     T: Transport + 'r,
 {
     #[inline]
-    fn publish_public_route_branch(&mut self, label: u8) -> RecvResult<u8> {
+    fn publish_public_route_branch(
+        &mut self,
+        label: u8,
+        mode: crate::endpoint::OfferMode,
+    ) -> RecvResult<crate::endpoint::public_types::PreviewMessage> {
+        if mode.incoming_only()
+            && self
+                .operation
+                .public_route_branch
+                .as_ref()
+                .is_none_or(|branch| {
+                    branch.branch_meta.kind != super::offer::BranchKind::WireRecv
+                        || self
+                            .progress
+                            .cursor
+                            .try_recv_meta_at(branch.branch_meta.cursor_index.as_usize())
+                            .is_none_or(|meta| mode.excludes(meta.label, meta.payload_kind))
+                })
+        {
+            let error = RecvError::PhaseInvariant;
+            self.poison_for_recv_error(&error);
+            return Err(error);
+        }
         self.reconcile_retirements();
         match self.transition_public_op(PublicOpEdge::PublishRouteBranch) {
-            super::core::PublicOpLease::Held => Ok(label),
+            super::core::PublicOpLease::Held => {
+                // Copy only the exact already materialized resident row. This
+                // observation adds no admission or error path; a terminal or
+                // inconsistent row has no typed contract to report.
+                let effect = self
+                    .operation
+                    .public_route_branch
+                    .as_ref()
+                    .filter(|branch| {
+                        branch.branch_meta.kind != super::offer::BranchKind::TerminalArm
+                            && branch.branch_meta.label == label
+                            && branch.branch_meta.cursor_index.as_usize()
+                                <= self.progress.cursor.local_steps_len()
+                    })
+                    .and_then(|branch| {
+                        self.progress
+                            .cursor
+                            .event_row_at(branch.branch_meta.cursor_index.as_usize())
+                    })
+                    .filter(|row| row.atom().label == label)
+                    .map(|row| row.effect());
+                Ok(crate::endpoint::public_types::PreviewMessage::new(
+                    label, effect,
+                ))
+            }
             super::core::PublicOpLease::Rejected | super::core::PublicOpLease::Faulted => Err(
                 RecvError::SessionFault(crate::invariant_some(self.session_fault())),
             ),
@@ -78,9 +124,10 @@ where
     #[inline]
     pub(in crate::endpoint) fn poll_public_offer(
         &mut self,
+        mode: crate::endpoint::OfferMode,
         cx: &mut core::task::Context<'_>,
         waiters: &mut WaiterTransfer,
-    ) -> Poll<RecvResult<u8>> {
+    ) -> Poll<RecvResult<crate::endpoint::public_types::PreviewMessage>> {
         if let Some(kind) = self.session_fault() {
             self.clear_endpoint_waiter(waiters);
             self.fail_session(kind);
@@ -99,14 +146,14 @@ where
             if !matches!(self.operation.pending_io, PendingIo::Empty) {
                 crate::invariant();
             }
-            return Poll::Ready(self.publish_public_route_branch(label));
+            return Poll::Ready(self.publish_public_route_branch(label, mode));
         }
         let mut offer_state = self
             .operation
             .pending_io
             .take_offer()
             .unwrap_or_else(OfferState::new);
-        let poll = self.poll_offer_state(&mut offer_state, cx);
+        let poll = self.poll_offer_state(&mut offer_state, mode, cx);
         self.reconcile_retirements();
         let poll = match self.session_fault() {
             Some(kind) => Poll::Ready(Err(RecvError::SessionFault(kind))),
@@ -124,7 +171,7 @@ where
                 if self.operation.public_route_branch.is_none() {
                     crate::invariant();
                 }
-                Poll::Ready(self.publish_public_route_branch(label))
+                Poll::Ready(self.publish_public_route_branch(label, mode))
             }
             Poll::Ready(Err(err)) => {
                 offer_state.discard_terminal();

@@ -707,3 +707,15 @@ The source-bound records are retained in
 `output/verification/ordinary-offer-v1/qualification.json` and
 `current-population-source.sha256`. Publishing this checkpoint does not replace
 local validation or turn unexecuted assignments into successes.
+
+
+## Foreign receiver restoration certificate
+
+The [all-raw restoration chain](supplemental/foreign-receiver/README.md) proves
+the sufficient source, FIFO, affine custody and required-return retirement
+conditions used by the foreign wire origin certificate. Its 16 exact modules
+and 132 public claims have a separate strict inventory and use the same
+whole-module zero-compiled-axiom auditor as the other implementation proofs.
+`check_implementation_proofs.sh` invokes this chain. The existing static model
+inventory is unchanged; `foreign_receiver_restoration` supplies 13 public
+constructor/runtime regressions, including the four focused runtime Miri cuts.

@@ -410,8 +410,19 @@ fn check_retained_continuation<const ROLE: u8>(
         }
         assert_eq!(
             cursor.retained_roll_continuation_after(candidate, 0..source_end),
-            retained && ROLE == 1 && candidate == 2 && source_end == 2,
+            retained && candidate == 2 && source_end == 2,
         );
+        if retained && ROLE == 0 && candidate == 2 && source_end == 2 {
+            // Borrow classification is direction independent. It must not
+            // let an actual outgoing continuation spend old completion on
+            // the unfinished current parallel visit.
+            let event = cursor.try_send_meta_at(candidate).unwrap();
+            assert!(
+                cursor
+                    .event_enabled(candidate, event.into(), &mut |_, _| None)
+                    .is_err()
+            );
+        }
     });
 }
 

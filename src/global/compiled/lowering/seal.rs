@@ -360,9 +360,11 @@ const fn route_controller_and_selectors<const E: usize>(
         route_arm_ranges_from_first_enter(scope_markers, route_enter_marker_idx);
     let route_scope = scope_markers.at(route_enter_marker_idx).scope_id;
     let has_dynamic_resolver = scope_has_dynamic_resolver(eff_list, route_scope);
-    // A resolver is issued to one logical view. An implicit choice can instead
-    // originate in distinct views owned by the same source-derived actor.
-    let owners = if has_dynamic_resolver { None } else { actors };
+    // Every first-visible head must name exactly the same source owner
+    // expression. Dynamic callbacks already belong to the common image/id;
+    // runtime invocation additionally requires an issued head view at that
+    // source-selected actor. Equal possible-owner sets are insufficient.
+    let owners = actors;
     if first_visible_controller(eff_list, (arm0_start, arm0_end), owners)
         .merge(first_visible_controller(
             eff_list,

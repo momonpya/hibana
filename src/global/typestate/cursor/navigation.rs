@@ -3,6 +3,11 @@ use super::{
 };
 use crate::global::event_program::LocalEventRow;
 use crate::global::role_program::RoleLocalDirection;
+
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "positive_entry_tests.rs"]
+mod tests;
+
 impl EventCursor {
     #[inline]
     pub(crate) fn has_route_scopes(&self) -> bool {
@@ -21,7 +26,7 @@ impl EventCursor {
     #[inline]
     pub(super) fn outbound_candidates<'a>(
         &'a self,
-        selector: crate::global::typestate::MessageSelector,
+        selector: crate::global::typestate::MessageSelector<'a>,
         indexed: impl Iterator<Item = usize> + Clone + 'a,
     ) -> impl Iterator<Item = usize> + Clone + 'a {
         let repeatable = self.has_reentry_scopes();
@@ -38,12 +43,63 @@ impl EventCursor {
                 }
                 let (event, _) =
                     crate::invariant_some(self.machine().event_program().operation_at(index));
+                if selector
+                    .excluded_entry
+                    .is_some_and(|excluded| excluded(event.dense_ordinal()))
+                {
+                    return false;
+                }
                 self.program_ref()
                     .event_atom_at(event.dense_ordinal())
                     .payload
                     == selector.payload_kind
             },
         )
+    }
+
+    /// The permanent guard is nonrepeating, so its existing completed source
+    /// send cannot refer to an older enclosing visit. No new progress bit.
+    pub(crate) fn source_send_committed(&self, event: usize) -> bool {
+        let index = self.source_effect_start(event);
+        self.event_row_at(index).is_some_and(|row| {
+            row.effect().dense_ordinal() == event
+                && row.direction() != RoleLocalDirection::Recv
+                && self.local_event_done(index)
+        })
+    }
+
+    /// Every raw incoming G row remains checked. A permanently incompatible
+    /// row requires its exact committed choice, even if presently done; every
+    /// other row requires the existing done bit and its reset certificate.
+    pub(crate) fn completed_positive_entry_guard(
+        &self,
+        head: usize,
+        later: usize,
+        committed_arm: &mut dyn FnMut(ScopeId) -> Option<u8>,
+    ) -> Option<u8> {
+        let program = self.machine().event_program();
+        let (role, departure, receipts) = program.positive_entry_receipts(head, later)?;
+        if !self.source_send_committed(departure) {
+            return None;
+        }
+        let mut index = receipts.start();
+        while index < receipts.end() {
+            let receipt = program.owned_receipt(index).0 as usize;
+            match program.positive_entry_receipt_choice(departure, receipt) {
+                Some((scope, arm)) => {
+                    if committed_arm(scope) != Some(arm) {
+                        return None;
+                    }
+                }
+                None => {
+                    if !self.local_event_done(receipt) {
+                        return None;
+                    }
+                }
+            }
+            index += 1;
+        }
+        Some(role)
     }
 
     /// Completed rows still identify a contract before live admission.
@@ -310,11 +366,11 @@ impl EventCursor {
     /// Logical operation owner, independent of the physical actor holding it.
     pub(crate) fn logical_role_at(&self, idx: usize) -> Option<u8> {
         let (eff, direction) = self.machine().event_program().operation_at(idx)?;
-        let atom = self.program_ref().event_atom_at(eff.dense_ordinal());
+        let (from, to) = self.program_ref().event_roles(eff.dense_ordinal());
         Some(if direction == RoleLocalDirection::Recv {
-            atom.to
+            to
         } else {
-            atom.from
+            from
         })
     }
 

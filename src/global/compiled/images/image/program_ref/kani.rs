@@ -148,33 +148,53 @@ fn descriptor_scope_marker_tag_is_exact_and_injective() {
     let right_event: DescriptorScopeEvent = kani::any();
     let left_reentry: ReentryMark = kani::any();
     let right_reentry: ReentryMark = kani::any();
-    let left = scope_marker_identity_tag(left_event, left_reentry);
-    let right = scope_marker_identity_tag(right_event, right_reentry);
+    let left_nullable: bool = kani::any();
+    let right_nullable: bool = kani::any();
+    let left = scope_marker_identity_tag(left_event, left_reentry, left_nullable);
+    let right = scope_marker_identity_tag(right_event, right_reentry, right_nullable);
 
     kani::cover!(left_event == right_event && left_reentry == right_reentry);
     kani::cover!(left_event != right_event);
     kani::cover!(left_event == right_event && left_reentry != right_reentry);
-    assert!((left == right) == (left_event == right_event && left_reentry == right_reentry));
+    kani::cover!(
+        left_event == right_event
+            && left_reentry == right_reentry
+            && left_nullable != right_nullable
+    );
+    assert!(
+        (left == right)
+            == (left_event == right_event
+                && left_reentry == right_reentry
+                && left_nullable == right_nullable)
+    );
 }
 
 #[kani::proof]
 fn proof_only_scope_entry_metadata_is_erased_from_descriptor_tags() {
     let reentry: ReentryMark = kani::any();
-    let expected = scope_marker_identity_tag(erase_scope_event(ScopeEvent::roll_enter()), reentry);
+    let expected =
+        scope_marker_identity_tag(erase_scope_event(ScopeEvent::roll_enter()), reentry, false);
 
     assert!(
-        scope_marker_identity_tag(erase_scope_event(ScopeEvent::route_enter(2)), reentry)
-            == expected
+        scope_marker_identity_tag(
+            erase_scope_event(ScopeEvent::route_enter(2)),
+            reentry,
+            false
+        ) == expected
     );
     assert!(
         scope_marker_identity_tag(
             erase_scope_event(ScopeEvent::route_arm_continuation()),
             reentry,
+            false,
         ) == expected
     );
     assert!(
-        scope_marker_identity_tag(erase_scope_event(ScopeEvent::parallel_enter(1)), reentry,)
-            == expected
+        scope_marker_identity_tag(
+            erase_scope_event(ScopeEvent::parallel_enter(1)),
+            reentry,
+            false
+        ) == expected
     );
 }
 

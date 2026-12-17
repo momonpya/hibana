@@ -200,6 +200,8 @@ where
         }
         ::core::ptr::addr_of_mut!((*context).sid).write(sid);
         ::core::ptr::addr_of_mut!((*context).program).write(descriptor.program());
+        ::core::ptr::addr_of_mut!((*context).source_queries)
+            .write(super::core::source_queries::SourceQueryCache::new());
         ::core::ptr::addr_of_mut!((*context).public_rv).write(public_rv);
         ::core::ptr::addr_of_mut!((*context).public_slot).write(public_slot);
         ::core::ptr::addr_of_mut!((*context).public_generation)

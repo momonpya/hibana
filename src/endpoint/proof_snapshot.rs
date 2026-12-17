@@ -320,7 +320,7 @@ fn observed_fault_name(fault: crate::rendezvous::SessionFaultKind) -> &'static s
     }
 }
 
-#[cfg(hibana_generated_protocols)]
+#[cfg(any(not(miri), hibana_generated_protocols))]
 pub(crate) fn observation_json(snapshot: &ActorSnapshot) -> std::string::String {
     let fault = snapshot
         .fault

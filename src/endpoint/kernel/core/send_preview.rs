@@ -1,7 +1,8 @@
+use super::send_preview_authority::ControllerSendPreview;
 use core::{cell::Cell, task::Poll};
 
 use super::{
-    CommitEventRow, CommitRow, OperationKernel, PublicActiveOp, SendError, SendMeta,
+    CommitEventRow, CommitRow, OperationKernel, PublicActiveOp, ScopeId, SendError, SendMeta,
     SendPreviewError, SendResult, StateIndex, Transport, state_index_to_usize,
 };
 
@@ -13,6 +14,39 @@ impl<'r, T> OperationKernel<'_, 'r, T>
 where
     T: Transport + 'r,
 {
+    fn permanently_departed_entry(&self, head: usize) -> bool {
+        let program = &self.context.program;
+        if program.source_nonrepeating(head) {
+            return false;
+        }
+        let Some(scope) = program.source_roll_containing(head, head + 1) else {
+            return false;
+        };
+        if !matches!(program.source_scope_bounds(scope), Some((start, _, _)) if start == head) {
+            return false;
+        }
+        let old = program.event_atom_at(head);
+        self.progress
+            .cursor
+            .declared_send_candidates(old.from, old.label)
+            .any(|index| {
+                let Some(row) = self.progress.cursor.event_row_at(index) else {
+                    return false;
+                };
+                let later = row.effect().dense_ordinal();
+                let Some(role) = self.progress.cursor.completed_positive_entry_guard(
+                    head,
+                    later,
+                    &mut |scope| self.selected_arm_for_scope(scope),
+                ) else {
+                    return false;
+                };
+                self.views
+                    .get(role)
+                    .is_none_or(|view| view.public_header.generation() == 0)
+            })
+    }
+
     fn poll_send_entry_views(&self, meta: SendMeta, index: StateIndex) -> Poll<SendResult<()>> {
         let step = self
             .progress
@@ -49,10 +83,171 @@ where
         }
     }
 
+    /// A fresh resolver can select an independent head of another live view.
+    /// Retain only an ordinary Wire request at its exact opposite source head.
+    /// The selected subtree must never use this borrowed Endpoint, including
+    /// as a moved payload, so holding the request cannot block that workflow.
+    fn inactive_coowned_head_can_wait(
+        &self,
+        scope: ScopeId,
+        selected: u8,
+        original: usize,
+    ) -> bool {
+        if self.operation.public_active_op != PublicActiveOp::Send
+            || !self.progress.cursor.route_scope_reentry(scope)
+            || self.progress.cursor.route_scope_resolver(scope).is_none()
+            || self.selected_arm_for_scope(scope).is_some()
+            || self.parked_preview_arm_for_scope(scope).is_some()
+            || !self.is_route_controller(scope)
+            || self.has_other_active_operations()
+        {
+            return false;
+        }
+        let Some(row) = self.progress.cursor.event_row_at(original) else {
+            return false;
+        };
+        let view = self.public_header.role();
+        if row.logical_role() != view
+            || !matches!(row.atom().payload, crate::eff::EventPayload::Wire(_))
+            || !self.permits_event(original)
+            || !self.owns_lane(usize::from(row.atom().lane))
+            || self.public_header.generation() == 0
+        {
+            return false;
+        }
+        let program = &self.context.program;
+        let Some((start, split, stop)) = program.source_route_bounds(scope) else {
+            return false;
+        };
+        let (selected_range, opposite_range) = match selected {
+            0 => (start..split, split..stop),
+            1 => (split..stop, start..split),
+            _ => return false,
+        };
+        let event = row.effect().dense_ordinal();
+        let owned_head = |head| match program.actor_binding_at(head) {
+            Some([owner, _]) => {
+                program.selected_actor(owner, &mut |known| self.selected_arm_for_scope(known))
+                    == Some(self.progress.cursor.role())
+            }
+            None => program.event_roles(head).0 == self.progress.cursor.role(),
+        };
+        if !opposite_range.contains(&event)
+            || program.event_roles(event).0 != view
+            || !program.source_event_is_head(opposite_range.start, event)
+            || !owned_head(event)
+            || selected_range.clone().any(|event| {
+                let atom = program.event_atom_at(event);
+                atom.from == view
+                    || atom.to == view
+                    || atom.payload == crate::eff::EventPayload::Endpoint(view)
+            })
+        {
+            return false;
+        }
+        let first = selected_range.start;
+        selected_range.into_iter().any(|event| {
+            let other = program.event_roles(event).0;
+            if other == view || !program.source_event_is_head(first, event) || !owned_head(event) {
+                return false;
+            }
+            let Some(other_view) = self.views.get(other) else {
+                return false;
+            };
+            if other_view.public_header.actor() != self.public_header.actor()
+                || other_view.public_header.generation() != self.public_header.generation()
+            {
+                return false;
+            }
+            // SAFETY: the common actor progress lease excludes another kernel.
+            // This distinct view cannot alias the mutable current operation.
+            let phase = unsafe { (*other_view.primary_operation().state.get()).public_active_op };
+            !matches!(
+                phase,
+                PublicActiveOp::SendPayload | PublicActiveOp::Poisoned
+            )
+        })
+    }
+
+    /// A callback can decline only an exact ordinary Wire head of this issued
+    /// logical view. The existing registry dispatch and current kernel lease
+    /// bind the program, actor, generation and resolver before this query.
+    /// Prior completed visits stay recorded; a live or parked selection wins.
+    pub(in crate::endpoint::kernel::core) fn temporary_resolver_unavailable_for_contract(
+        &self,
+        scope: ScopeId,
+        resolver_id: u16,
+        label: u8,
+        payload: crate::eff::EventPayload,
+    ) -> bool {
+        if self.operation.public_active_op != PublicActiveOp::Send
+            || !matches!(payload, crate::eff::EventPayload::Wire(_))
+            || self.session_fault().is_some()
+            || self.public_header.generation() == 0
+            || self
+                .views
+                .get(self.public_header.role())
+                .is_none_or(|view| !core::ptr::eq(&view.public_header, self.public_header))
+            || self.has_other_active_operations()
+            || !self.is_route_controller(scope)
+            || self.selected_live_arm_for_scope(scope).is_some()
+            || self.parked_preview_arm_for_scope(scope).is_some()
+            || !self
+                .progress
+                .cursor
+                .route_scope_resolver(scope)
+                .is_some_and(|current| current.resolver_id() == resolver_id)
+        {
+            return false;
+        }
+        let program = &self.context.program;
+        let Some((start, split, stop)) = program.source_route_bounds(scope) else {
+            return false;
+        };
+        let view = self.public_header.role();
+        self.progress
+            .cursor
+            .declared_send_candidates(view, label)
+            .any(|index| {
+                let Some(row) = self.progress.cursor.event_row_at(index) else {
+                    return false;
+                };
+                if row.logical_role() != view
+                    || row.atom().payload != payload
+                    || !self.permits_event(index)
+                    || !self.owns_lane(usize::from(row.atom().lane))
+                {
+                    return false;
+                }
+                let event = row.effect().dense_ordinal();
+                let arm_start = if start <= event && event < split {
+                    start
+                } else if split <= event && event < stop {
+                    split
+                } else {
+                    return false;
+                };
+                if program.event_roles(event).0 != view
+                    || !program.source_event_is_head(arm_start, event)
+                {
+                    return false;
+                }
+                match program.actor_binding_at(event) {
+                    Some([owner, _]) => {
+                        program
+                            .selected_actor(owner, &mut |known| self.selected_arm_for_scope(known))
+                            == Some(self.progress.cursor.role())
+                    }
+                    None => view == self.progress.cursor.role(),
+                }
+            })
+    }
+
     #[inline]
     fn map_send_preview_error(error: SendPreviewError) -> Poll<SendError> {
         match error {
             SendPreviewError::Unavailable => Poll::Ready(SendError::OutOfOrder),
+            SendPreviewError::InactiveResolverArm { .. } => Poll::Ready(SendError::OutOfOrder),
             SendPreviewError::OtherViewPending => Poll::Pending,
             SendPreviewError::Invariant => Poll::Ready(SendError::PhaseInvariant),
             SendPreviewError::OutOfOrder => Poll::Ready(SendError::OutOfOrder),
@@ -70,6 +265,9 @@ where
     /// A declared borrowed-payload contract with an unavailable source prefix
     /// is refused before callbacks or I/O without faulting. Scope mismatches,
     /// owned sends and resolver rejection retain their terminal boundaries.
+    /// After a valid dynamic resolver answer, an exact contract in its opposite
+    /// arm can also be unavailable before payload admission. That answer may
+    /// emit a resolver audit; it does not publish a rejected send or choice.
     #[inline(never)]
     pub(crate) fn poll_send_preview(
         &mut self,
@@ -98,6 +296,7 @@ where
                 }
             }
             let preview_error = Cell::new(None::<SendError>);
+            let temporary_refusal = Cell::new(false);
             let preview_result = {
                 let endpoint = &*self;
                 let held = endpoint.held;
@@ -111,16 +310,24 @@ where
 
                 let bounds = endpoint.region.bounds();
                 selector.borrowed = endpoint.operation_borrow(&bounds, &borrowed);
+                let excluded_entry = |event| endpoint.permanently_departed_entry(event);
+                selector.excluded_entry = Some(&excluded_entry);
 
                 let mut committed_arm_for_scope = |scope| endpoint.selected_arm_for_scope(scope);
-                let mut preview_controller_arm_for_scope =
-                    |scope| match endpoint.preview_controller_send_arm_for_scope(scope) {
-                        Ok(arm) => arm,
-                        Err(error) => {
-                            preview_error.set(Some(error));
-                            None
-                        }
-                    };
+                let mut preview_controller_arm_for_scope = |scope| match endpoint
+                    .preview_controller_send_arm_for_scope(scope, target_label, target_payload)
+                {
+                    Ok(ControllerSendPreview::Selected(arm)) => Some(arm),
+                    Ok(ControllerSendPreview::Unresolved) => None,
+                    Ok(ControllerSendPreview::Unavailable) => {
+                        temporary_refusal.set(true);
+                        None
+                    }
+                    Err(error) => {
+                        preview_error.set(Some(error));
+                        None
+                    }
+                };
                 let mut selected_arm_for_scope =
                     |scope| match endpoint.preview_send_arm_for_scope(scope) {
                         Ok(arm) => arm,
@@ -143,6 +350,24 @@ where
             if let Some(error) = preview_error.get() {
                 return Poll::Ready(Err(error));
             }
+            // Existing callback errors keep their exact last-error order.
+            // A temporary nonselection never overwrites or conceals one.
+            if temporary_refusal.get() {
+                return Poll::Ready(Err(SendError::Unavailable));
+            }
+            let preview_result = match preview_result {
+                Err(SendPreviewError::InactiveResolverArm {
+                    scope,
+                    selected,
+                    original,
+                }) => {
+                    if self.inactive_coowned_head_can_wait(scope, selected, original) {
+                        return Poll::Pending;
+                    }
+                    Err(SendPreviewError::Unavailable)
+                }
+                other => other,
+            };
             let (meta, cursor_index) = match preview_result {
                 Ok(preview) => preview,
                 Err(SendPreviewError::Unavailable)

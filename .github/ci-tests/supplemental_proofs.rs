@@ -51,15 +51,17 @@ fn run(args: &[String]) -> AuditResult<()> {
         require(args.len() == 2, "usage: module-self-test")?;
         return module_self_test(&env::var("LEAN_BIN").unwrap_or_else(|_| "lean".into()));
     }
-    if args[1] == "module" {
+    if args[1] == "module" || args[1] == "module-serial" {
+        let serial = args[1] == "module-serial";
         require(
-            args.len() == 3 || args.len() == 4,
-            "usage: module SOURCE [OUTPUT]",
+            args.len() == 4 || (!serial && args.len() == 3),
+            "usage: module SOURCE [OUTPUT] | module-serial SOURCE OUTPUT",
         )?;
         return lean_module::check(
             &env::var("LEAN_BIN").unwrap_or_else(|_| "lean".into()),
             Path::new(&args[2]),
             args.get(3).map(Path::new),
+            serial,
         );
     }
     if args[1] == "version" {
@@ -125,18 +127,37 @@ fn module_self_test(lean: &str) -> Result<(), String> {
             ),
             ("empty", "def data : Nat := 3", false),
             (
+                "native",
+                "import Std\ntheorem checked : 1 + 1 = 2 := by native_decide",
+                false,
+            ),
+            (
                 "comment",
                 "-- sorry axiom native_decide\ntheorem checked : True := by trivial",
                 true,
             ),
         ] {
-            let file = directory.join(format!("{name}.lean"));
+            let file = directory.join(format!("{}.lean", name.replace('-', "_")));
             fs::write(&file, source).map_err(|e| e.to_string())?;
-            println!("Compiled-axiom control {name}: expected accepted={accepted}");
-            if lean_module::check(lean, &file, None).is_ok() != accepted {
-                return Err(format!("compiled axiom audit misclassified {name}"));
+            for serial in [false, true] {
+                let compiled = file.with_extension("olean");
+                if serial {
+                    fs::write(&compiled, "stale invalid object must be replaced")
+                        .map_err(|error| error.to_string())?;
+                }
+                println!(
+                    "Compiled-axiom control {name}: serial={serial} expected accepted={accepted}"
+                );
+                if lean_module::check(lean, &file, serial.then_some(compiled.as_path()), serial)
+                    .is_ok()
+                    != accepted
+                {
+                    return Err(format!(
+                        "compiled axiom audit misclassified {name}: serial={serial}"
+                    ));
+                }
+                checked += 1;
             }
-            checked += 1;
         }
         fs::create_dir(directory.join("Hibana")).map_err(|e| e.to_string())?;
         for (name, source, accepted) in [

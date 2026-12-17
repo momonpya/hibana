@@ -60,7 +60,8 @@ fn main() {
         let wait_module = Path::new(output).join("AlternateVisitWait.olean");
         let compiled = (file.file_name().unwrap() == "AlternateVisitWait.lean")
             .then_some(wait_module.as_path());
-        lean_module::check(lean, file, compiled).expect("compiled implementation theorem closures");
+        lean_module::check(lean, file, compiled, false)
+            .expect("compiled implementation theorem closures");
     }
     println!("PASS implementation proof modules={}", files.len());
 }

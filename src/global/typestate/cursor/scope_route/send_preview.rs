@@ -12,9 +12,7 @@ struct SendPreviewRouteArm {
 }
 
 struct SendPreviewDecisionContext<'a> {
-    role: u8,
-    target_label: u8,
-    target_payload: crate::eff::EventPayload,
+    selector: MessageSelector<'a>,
     preview_route_arm: &'a mut Option<SendPreviewRouteArm>,
     committed_arm_for_scope: &'a mut dyn FnMut(ScopeId) -> Option<u8>,
     preview_controller_arm_for_scope: &'a mut dyn FnMut(ScopeId) -> Option<u8>,
@@ -168,6 +166,36 @@ impl EventCursor {
                     actual: target_payload,
                 });
             }
+            // A declared borrowed request in the opposite resolver arm is
+            // unavailable before admission. Keep the exact original row's
+            // borrow bounds: another matching occurrence cannot justify it.
+            if matches!(target_payload, crate::eff::EventPayload::Wire(_))
+                && self.route_scope_has_dynamic_resolver(scope_id)
+                && self.send_preview_outbound_contract_matches(index, selector)
+                && self.event_row_at(index).is_some_and(|row| {
+                    selector
+                        .borrowed
+                        .fragment
+                        .is_none_or(|range| range.contains(&row.effect().dense_ordinal()))
+                })
+                && self.route_scope_slot(scope_id).is_some_and(|slot| {
+                    let opposite = match arm {
+                        0 => 1,
+                        1 => 0,
+                        _ => return false,
+                    };
+                    self.machine()
+                        .event_program()
+                        .route_arm_event_row_by_slot(slot, opposite)
+                        .is_some_and(|rows| rows.start() <= index && index < rows.end())
+                })
+            {
+                return Err(SendPreviewError::InactiveResolverArm {
+                    scope: scope_id,
+                    selected: arm,
+                    original: index,
+                });
+            }
             return Err(SendPreviewError::LabelMismatch {
                 expected: entry_label,
                 actual: target_label,
@@ -299,8 +327,8 @@ impl EventCursor {
             && let Some((arm, entry_idx)) = self
                 .intrinsic_send_preview_controller_arm_entry_for_contract(
                     scope_id,
-                    ctx.target_label,
-                    ctx.target_payload,
+                    ctx.selector.label,
+                    ctx.selector.payload_kind,
                 )
             && let Some(committed) = (ctx.committed_arm_for_scope)(scope_id)
             && committed != arm
@@ -324,14 +352,7 @@ impl EventCursor {
             let selected_idx = self.send_preview_selected_controller_index_for_contract(
                 scope_id,
                 selected,
-                (
-                    *idx,
-                    crate::global::typestate::MessageSelector::new(
-                        ctx.role,
-                        ctx.target_label,
-                        ctx.target_payload,
-                    ),
-                ),
+                (*idx, ctx.selector),
             )?;
             if let Some(committed) = (ctx.committed_arm_for_scope)(scope_id)
                 && committed != selected
@@ -353,8 +374,8 @@ impl EventCursor {
             && let Some((arm, entry_idx)) = self
                 .intrinsic_send_preview_controller_arm_entry_for_contract(
                     scope_id,
-                    ctx.target_label,
-                    ctx.target_payload,
+                    ctx.selector.label,
+                    ctx.selector.payload_kind,
                 )
         {
             if let Some(committed) = (ctx.committed_arm_for_scope)(scope_id)
@@ -397,8 +418,11 @@ impl EventCursor {
         if !at_decision {
             return;
         }
-        let lane_wire =
-            (ctx.lane_for_contract_or_offer)(scope_id, ctx.target_label, ctx.target_payload);
+        let lane_wire = (ctx.lane_for_contract_or_offer)(
+            scope_id,
+            ctx.selector.label,
+            ctx.selector.payload_kind,
+        );
         let selected_arm = match (ctx.selected_arm_for_scope)(scope_id) {
             Some(arm) => Some(arm),
             None => (*ctx.preview_route_arm).and_then(|preview| {
@@ -439,7 +463,10 @@ impl EventCursor {
             let at_decision = at_route_start || unlabeled;
 
             if self.contains_route_controller(scope_id)
-                && self.machine().route_controller_role(scope_id) == ctx.role
+                && self
+                    .program_ref()
+                    .source_route_controller_head(scope_id, ctx.selector.role)
+                    .is_some()
             {
                 self.send_preview_apply_controller_route_decision_for_contract(
                     idx,
@@ -619,6 +646,15 @@ impl EventCursor {
                 super::EventAdmissionError::OtherViewPending => SendPreviewError::OtherViewPending,
                 super::EventAdmissionError::Invariant
                 | super::EventAdmissionError::EntryViewUnavailable => SendPreviewError::Invariant,
+                super::EventAdmissionError::PredecessorPending
+                | super::EventAdmissionError::HeldPredecessorPending
+                    if matches!(target_payload, crate::eff::EventPayload::Wire(_))
+                        && selector.borrowed.fragment.is_none_or(|range| {
+                            range.contains(&current_meta.eff_index.dense_ordinal())
+                        }) =>
+                {
+                    SendPreviewError::Unavailable
+                }
                 super::EventAdmissionError::HeldPredecessorPending
                     if selector.borrowed.peers.is_some()
                         && matches!(target_payload, crate::eff::EventPayload::Wire(_)) =>
@@ -665,8 +701,6 @@ impl EventCursor {
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
         lane_for_contract_or_offer: &mut dyn FnMut(ScopeId, u8, crate::eff::EventPayload) -> u8,
     ) -> Result<(SendMeta, StateIndex), SendPreviewError> {
-        let target_label = selector.label;
-        let target_payload = selector.payload_kind;
         let source = selector.borrowed.fragment.cloned().unwrap_or(0..usize::MAX);
         let indexed = self.machine().event_program().outbound_candidates(
             selector.role,
@@ -685,7 +719,11 @@ impl EventCursor {
                 if !self.has_route_scopes() {
                     let meta = self.send_preview_meta_at_index(selector.role, idx, None)?;
                     if indexed.len() > 1
-                        && self.has_parallel_send_contract(selector, meta.eff_index.dense_ordinal())
+                        && self.has_parallel_send_contract(
+                            selector,
+                            meta.eff_index.dense_ordinal(),
+                            committed_arm_for_scope,
+                        )
                     {
                         return Err(SendPreviewError::Unavailable);
                     }
@@ -708,9 +746,12 @@ impl EventCursor {
                 .send_preview_scope_at_depth_for_decision(idx, 0)
                 .and_then(|scope| self.route_scope_rows(scope))
                 .map_or(idx..idx + 1, |route| route.start()..route.end());
-            let mut eligible = self
-                .outbound_candidates(selector, indexed.filter(|row| candidates.contains(row)))
-                .filter_map(|index| {
+            let mut any_eligible = false;
+            let mut any_unambiguous = false;
+            for index in
+                self.outbound_candidates(selector, indexed.filter(|row| candidates.contains(row)))
+            {
+                let effect = {
                     let row = crate::invariant_some(self.event_row_at(index));
                     let conflict = row.conflict();
                     let mut arms = |scope, view| match view {
@@ -724,11 +765,16 @@ impl EventCursor {
                     self.event_eligibility(row, ScopeId::none(), &mut arms)
                         .ok()
                         .map(|_| row.effect().dense_ordinal())
-                });
-            if let Some(first) = eligible.next()
-                && self.has_parallel_send_contract(selector, first)
-                && eligible.all(|event| self.has_parallel_send_contract(selector, event))
-            {
+                };
+                if let Some(event) = effect {
+                    any_eligible = true;
+                    if !self.has_parallel_send_contract(selector, event, committed_arm_for_scope) {
+                        any_unambiguous = true;
+                        break;
+                    }
+                }
+            }
+            if any_eligible && !any_unambiguous {
                 return Err(SendPreviewError::Unavailable);
             }
         }
@@ -736,9 +782,7 @@ impl EventCursor {
 
         {
             let mut route_decision = SendPreviewDecisionContext {
-                role: selector.role,
-                target_label,
-                target_payload,
+                selector,
                 preview_route_arm: &mut preview_route_arm,
                 committed_arm_for_scope,
                 preview_controller_arm_for_scope,
@@ -766,7 +810,11 @@ impl EventCursor {
                 // An eligible alternative allowed resolution. Only the row
                 // actually selected can authorize a whole send.
                 if shared_contract
-                    && self.has_parallel_send_contract(selector, result.0.eff_index.dense_ordinal())
+                    && self.has_parallel_send_contract(
+                        selector,
+                        result.0.eff_index.dense_ordinal(),
+                        committed_arm_for_scope,
+                    )
                 {
                     return Err(SendPreviewError::Unavailable);
                 }

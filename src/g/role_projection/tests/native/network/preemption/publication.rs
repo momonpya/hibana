@@ -88,11 +88,27 @@ pub(super) fn write_observations(
         descriptor_source(image)
     );
     for (index, cut) in operations.iter().enumerate() {
+        // Use the existing sort theorem rather than reducing its well-founded
+        // recursion. Every expected lane is still proved from this real image.
+        let proof = std::format!(
+            r#"  have ownLanes : asyncOperationImage.operationSlotLanes 0 = [0, 1, 2, 3] := by
+    change ([0, 1, 2, 3] : List Nat).mergeSort (· ≤ ·) = [0, 1, 2, 3]
+    exact List.mergeSort_of_pairwise (by decide)
+  have resourceLanes : asyncOperationImage.operationSlotLanes 10 = [0, 2] := by
+    change ([0, 2] : List Nat).mergeSort (· ≤ ·) = [0, 2]
+    exact List.mergeSort_of_pairwise (by decide)
+  simp only [asyncOperationCut{index}, Hibana.PublicOperationCut.matches,
+    Hibana.RustDescriptorImage.operationSlotKeys,
+    Hibana.RustDescriptorImage.borrowOwnedLanes,
+    List.flatMap_cons, List.flatMap_nil, ownLanes, resourceLanes]
+  decide"#
+        );
         writeln!(
             source,
             "def asyncOperationCut{index} : Hibana.PublicOperationCut := {}\n\n\
             theorem async_operation_cut_{index}_matches :\n\
-            asyncOperationCut{index}.matches asyncOperationImage = true := by decide\n",
+            asyncOperationCut{index}.matches asyncOperationImage = true := by\n\
+            {proof}\n",
             operation_cut_source(cut)
         )
         .unwrap();

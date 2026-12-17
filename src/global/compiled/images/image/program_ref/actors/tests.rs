@@ -10,6 +10,59 @@ use crate::global::{
 mod source_order;
 
 #[test]
+fn image_constructor_rejects_invalid_scope_after_a_nullable_enter() {
+    use crate::{g, global::compiled::lowering::CompiledProgramImage};
+    type Step = g::Send<0, 1, g::Msg<2, ()>>;
+    type Steps = g::Roll<Step, 0>;
+    const SOURCE: g::ProgramSourceData<16> = g::ProgramSourceData::lower::<Steps>();
+    const PLAN: ProgramImagePlan = ProgramImagePlan::from_source(&SOURCE);
+    const SUMMARY: CompiledProgramImage = CompiledProgramImage::scan_const(SOURCE.eff_list());
+    static BYTES: ProgramImageBytes<256> =
+        match ProgramImageBytes::from_source_if_fits(&SOURCE, PLAN.columns()) {
+            Some(bytes) => bytes,
+            None => panic!("nullable marker fixture storage"),
+        };
+    const IMAGE: CompiledProgramRef = BYTES.compiled_ref(&SUMMARY, PLAN.columns());
+
+    const fn corrupted_final_scope(raw: u16) -> [u8; 256] {
+        let mut bytes = [0; 256];
+        let base = PLAN.columns().blob_len();
+        let mut byte = 0;
+        while byte < base {
+            bytes[byte] = IMAGE.byte_at(byte);
+            byte += 1;
+        }
+        byte = 0;
+        while byte < IMAGE.source_order.len() {
+            bytes[base + byte] = IMAGE.source_order.byte_at(byte);
+            byte += 1;
+        }
+        assert!(IMAGE.resolver_index.len() == 0);
+        let count = IMAGE.source_scope_marker_count();
+        let markers = PLAN.columns().scope_markers_for(count);
+        let at = markers.offset as usize + (count - 1) * 5 + 2;
+        bytes[at] = raw as u8;
+        bytes[at + 1] = (raw >> 8) as u8;
+        bytes
+    }
+    static RESERVED_BIT: [u8; 256] = corrupted_final_scope(0x8000);
+    static INVALID_KIND: [u8; 256] = corrupted_final_scope(0x6000);
+
+    assert!(IMAGE.source_scope_marker_count() > 1);
+    assert!(IMAGE.source_marker_at(0).expect("early enter").2 & 8 != 0);
+    assert!(IMAGE.source_has_nullable_roll());
+    for bytes in [&RESERVED_BIT, &INVALID_KIND] {
+        assert!(
+            std::panic::catch_unwind(|| {
+                CompiledProgramRef::compact(IMAGE.facts, PLAN.columns(), bytes)
+            })
+            .is_err(),
+            "all marker scopes must be checked before a nullable query can run"
+        );
+    }
+}
+
+#[test]
 fn a_route_choice_excludes_only_resources_confined_to_its_other_arm_in_this_visit() {
     use crate::{Endpoint, g, global::compiled::lowering::CompiledProgramImage};
     type Loan = g::Msg<1, Endpoint<'static, 7>>;
@@ -490,4 +543,102 @@ fn first_endpoint_catalog_matches_independent_prefixes_for_all_roles() {
     // zero is the first transfer even though an actor binding is conditional.
     assert_eq!(first[255], 0);
     assert!(first[..255].iter().all(|&event| event == u16::MAX));
+}
+
+#[test]
+fn nullable_prefix_matches_the_full_scan_on_real_nested_source_bodies() {
+    use crate::{g, global::compiled::lowering::CompiledProgramImage};
+
+    type Step = g::Send<0, 1, g::Msg<2, ()>>;
+    type OptionalPair = g::Roll<g::Seq<Step, Step>, 0>;
+    type Choice = g::Route<OptionalPair, g::Roll<Step>>;
+    type Parallel =
+        g::Par<g::Seq<g::Roll<Choice, 0>, Step>, g::Roll<g::Seq<Step, g::Roll<Step, 0>>, 0>>;
+    type Steps = g::Seq<
+        g::Roll<Step>,
+        g::Seq<Parallel, g::Seq<g::Roll<g::Seq<Step, g::Roll<Step, 0>>, 0>, Step>>,
+    >;
+    const SOURCE: g::ProgramSourceData<64> = g::ProgramSourceData::lower::<Steps>();
+    const PLAN: ProgramImagePlan = ProgramImagePlan::from_source(&SOURCE);
+    const SUMMARY: CompiledProgramImage = CompiledProgramImage::scan_const(SOURCE.eff_list());
+    static BYTES: ProgramImageBytes<1024> =
+        match ProgramImageBytes::from_source_if_fits(&SOURCE, PLAN.columns()) {
+            Some(bytes) => bytes,
+            None => panic!("nullable source-order fixture storage"),
+        };
+    const IMAGE: CompiledProgramRef = BYTES.compiled_ref(&SUMMARY, PLAN.columns());
+    let tree = &<Steps as g::ProgramShape>::SOURCE_NODE;
+    let events = tree.event_count();
+    let mut some_true = false;
+    let mut some_nullable_false = false;
+    let mut some_positive = false;
+    for marker in 0..IMAGE.source_scope_marker_count() {
+        let Some((scope, start, stop, nullable)) = IMAGE.source_roll_at_with_empty(marker) else {
+            continue;
+        };
+        assert_eq!(nullable, IMAGE.source_roll_allows_empty(scope));
+        for after in (0..=events).chain([events + 1, usize::MAX]) {
+            // Complete original algorithm, with the separately retained old
+            // marker-scan relation. No last-row oracle is used.
+            let full_scan = IMAGE.source_roll_allows_empty(scope)
+                && start < stop
+                && stop <= after
+                && after < events
+                && (start..stop).all(|before| IMAGE.source_precedes_scan(before, after));
+            let source_tree = nullable
+                && start < stop
+                && stop <= after
+                && after < events
+                && (start..stop).all(|before| tree.before(before, after));
+            assert_eq!(
+                full_scan, source_tree,
+                "independent body oracle {scope:?}/{after}"
+            );
+            assert_eq!(
+                IMAGE.nullable_roll_precedes(scope, after),
+                full_scan,
+                "nullable prefix {scope:?}/{after}"
+            );
+            some_true |= full_scan;
+            some_nullable_false |= nullable && !full_scan;
+            some_positive |= !nullable;
+        }
+    }
+    assert!(some_true && some_nullable_false && some_positive);
+    for scope in [ScopeId::none(), ScopeId::parallel(0), ScopeId::route(0)] {
+        for after in (0..=events).chain([events + 1, usize::MAX]) {
+            assert!(!IMAGE.nullable_roll_precedes(scope, after));
+        }
+    }
+}
+
+#[test]
+fn sealed_nullable_presence_matches_decoded_marker_scan() {
+    use crate::{g, global::compiled::lowering::CompiledProgramImage};
+    type Step = g::Send<0, 1, g::Msg<2, ()>>;
+
+    macro_rules! check_image {
+        ($steps:ty, $expected:expr) => {{
+            type Steps = $steps;
+            const SOURCE: g::ProgramSourceData<32> = g::ProgramSourceData::lower::<Steps>();
+            const PLAN: ProgramImagePlan = ProgramImagePlan::from_source(&SOURCE);
+            const SUMMARY: CompiledProgramImage =
+                CompiledProgramImage::scan_const(SOURCE.eff_list());
+            static BYTES: ProgramImageBytes<512> =
+                match ProgramImageBytes::from_source_if_fits(&SOURCE, PLAN.columns()) {
+                    Some(bytes) => bytes,
+                    None => panic!("nullable presence fixture storage"),
+                };
+            const IMAGE: CompiledProgramRef = BYTES.compiled_ref(&SUMMARY, PLAN.columns());
+            let decoded_reference = (0..IMAGE.source_scope_marker_count())
+                .any(|marker| IMAGE.source_marker_at(marker).expect("checked marker").2 & 8 != 0);
+            assert_eq!(decoded_reference, $expected);
+            assert_eq!(IMAGE.source_has_nullable_roll(), decoded_reference);
+        }};
+    }
+
+    check_image!(Step, false);
+    check_image!(g::Roll<Step, 1>, false);
+    check_image!(g::Roll<Step, 0>, true);
+    check_image!(g::Seq<g::Roll<Step, 1>, g::Roll<Step, 0>>, true);
 }

@@ -7,9 +7,15 @@ mod first_recv_dispatch;
 mod frontier_types;
 #[cfg(all(test, hibana_repo_tests))]
 mod handoff_tests;
+#[cfg(all(test, hibana_repo_tests))]
+mod incoming_interest_tests;
 mod ingress;
 mod ingress_types;
 mod materialization;
+#[cfg(all(test, hibana_repo_tests))]
+mod ordinary_preview_reentry_tests;
+#[cfg(all(test, hibana_repo_tests))]
+mod ordinary_transfer_tests;
 mod passive;
 mod profile;
 mod progress;
@@ -24,6 +30,8 @@ mod select_candidates;
 mod select_observed;
 mod select_scope_selection;
 mod state;
+#[cfg(all(test, hibana_repo_tests))]
+mod typed_interest_tests;
 use core::task::Poll;
 
 use super::authority::RouteResolveStep;
@@ -70,6 +78,7 @@ where
     pub(crate) fn poll_offer_state(
         &mut self,
         state: &mut OfferState<'r>,
+        mode: crate::endpoint::OfferMode,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<u8>> {
         // Waiting directions register their wakers once. A direction where we
@@ -79,17 +88,18 @@ where
         let mut try_choice_first = true;
         loop {
             let step = match state.execution.kind() {
-                OfferExecutionKind::Uninitialized => self.poll_offer_uninitialized(state),
+                OfferExecutionKind::Uninitialized => self.poll_offer_uninitialized(state, mode),
                 OfferExecutionKind::Selecting => self.poll_offer_selecting(
                     state,
+                    mode,
                     cx,
                     &mut inspected_lanes,
                     try_choice_first.then_some(&mut deferred_lane),
                 ),
                 OfferExecutionKind::Collecting => {
-                    self.poll_offer_collecting(state, cx, &mut inspected_lanes)
+                    self.poll_offer_collecting(state, mode, cx, &mut inspected_lanes)
                 }
-                OfferExecutionKind::Resolving => self.poll_offer_resolving(state, cx),
+                OfferExecutionKind::Resolving => self.poll_offer_resolving(state, mode, cx),
             };
             match step {
                 Poll::Pending => {
@@ -153,16 +163,19 @@ where
     fn poll_offer_uninitialized(
         &mut self,
         state: &mut OfferState<'r>,
+        mode: crate::endpoint::OfferMode,
     ) -> Poll<RecvResult<Option<u8>>> {
-        // Without a choice or any receive/local row, this view cannot expose
-        // an offer. Waiting would require its caller to perform a typed send
-        // through the very borrow held by this future.
+        // Ordinary wire outputs still need a typed send carrying actual data.
+        // An ordinary affine transfer may expose source intent without moving
+        // or reserving its Endpoint payload. Incoming mode is unchanged.
         if !self.progress.cursor.has_route_scopes()
             && !(0..self.progress.cursor.local_steps_len()).any(|index| {
                 self.progress.cursor.event_row_at(index).is_some_and(|row| {
                     row.logical_role() == self.public_header.role()
                         && self.permits_event(index)
-                        && row.direction() != crate::global::role_program::RoleLocalDirection::Send
+                        && (row.direction()
+                            != crate::global::role_program::RoleLocalDirection::Send
+                            || mode.allows_ordinary_send(row.atom().label, row.atom().payload))
                 })
             })
         {
@@ -179,6 +192,7 @@ where
     fn poll_offer_selecting(
         &mut self,
         state: &mut OfferState<'r>,
+        mode: crate::endpoint::OfferMode,
         cx: &mut core::task::Context<'_>,
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
         deferred_lane: Option<&mut Option<u8>>,
@@ -191,7 +205,7 @@ where
             crate::invariant();
         };
         let projected = if ingress.is_empty() {
-            let frontier = self.read_projected_offer_frontier(frontier_visited, None)?;
+            let frontier = self.read_offer_frontier_for_mode(frontier_visited, mode)?;
             match self.poll_any_active_offer_transport_frame(
                 cx,
                 inspected_lanes,
@@ -209,12 +223,23 @@ where
         } else {
             None
         };
+        // Poll and preserve real ingress before considering an unframed
+        // transfer. No callback occurs between this fresh admission and
+        // publication. A preview never supplies the affine payload itself.
+        if !mode.incoming_only()
+            && ingress.is_empty()
+            && let Some(index) = self.read_ordinary_send_offer(mode)
+            && let Some(plan) = self.prepare_ordinary_send(index, mode)?
+        {
+            return Poll::Ready(Ok(Some(self.produce_branch(plan))));
+        }
         let selection_result = self.select_scope(
             ingress.transport_lane_wire(),
             ingress.transport_frame_key(),
             ingress.transport_observation(self.context.sid.raw(), self.public_header.role()),
             frontier_visited,
             projected,
+            mode,
         );
         let selection = match selection_result {
             Ok(None) => {
@@ -229,7 +254,7 @@ where
                 // Ordinary input supplies no route knowledge. Preserve an
                 // independently runnable choice instead of letting an unrelated
                 // queued input hide it, as the route-only offer already did.
-                let frontier = match self.read_projected_offer_frontier(frontier_visited, None) {
+                let frontier = match self.read_offer_frontier_for_mode(frontier_visited, mode) {
                     Ok(frontier) => frontier,
                     Err(error) => {
                         ordinary.discard_terminal();
@@ -280,6 +305,7 @@ where
                         ),
                         frontier_visited,
                         None,
+                        mode,
                     );
                     match selection {
                         Ok(Some(ObservedIngressSelection::Branch(_))) => {
@@ -345,10 +371,26 @@ where
         Poll::Ready(Ok(None))
     }
 
+    /// Receive interest narrows selection, never source admission. Preserve
+    /// every interested enabled transport lane but omit autonomous choices.
+    fn read_offer_frontier_for_mode(
+        &self,
+        visited: &FrontierVisitSet,
+        mode: crate::endpoint::OfferMode,
+    ) -> RecvResult<select_candidates::ProjectedOfferFrontier> {
+        let mut frontier = self.read_projected_offer_frontier_with_interest(visited, None, mode)?;
+        if mode.incoming_only() {
+            frontier.candidate = None;
+            frontier.ready_without_input = false;
+        }
+        Ok(frontier)
+    }
+
     #[inline(never)]
     fn poll_offer_collecting(
         &mut self,
         state: &mut OfferState<'r>,
+        mode: crate::endpoint::OfferMode,
         cx: &mut core::task::Context<'_>,
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
     ) -> Poll<RecvResult<Option<u8>>> {
@@ -381,7 +423,8 @@ where
                 Poll::Pending => {
                     // No selected-scope frame is owned yet. Keep independent
                     // active receive lanes armed while this scope is waiting.
-                    let incoming = self.read_projected_incoming(inspected_lanes);
+                    let incoming =
+                        self.read_projected_incoming_with_interest(inspected_lanes, mode);
                     match self.poll_any_active_offer_transport_frame(cx, inspected_lanes, &incoming)
                     {
                         Poll::Ready(Ok(Some(frame))) => {
@@ -436,6 +479,7 @@ where
     fn poll_offer_resolving(
         &mut self,
         state: &mut OfferState<'r>,
+        mode: crate::endpoint::OfferMode,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<Option<u8>>> {
         let mut restart = None;
@@ -527,7 +571,23 @@ where
                         ) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Ok(Some(plan))) => {
-                                branch_label = Some(self.produce_branch(plan));
+                                if self.offer_plan_matches_interest(&plan, mode) {
+                                    branch_label = Some(self.produce_branch(plan));
+                                } else {
+                                    // prepare_frontier_facts already visited
+                                    // this exact entry. The unframed preview
+                                    // carries no committed progress or payload.
+                                    // Continue the same bounded search so other
+                                    // inputs and interested outputs remain live.
+                                    drop(plan);
+                                    restart = Some((
+                                        frontier_visited.take(),
+                                        core::mem::replace(
+                                            &mut stage.ingress,
+                                            OfferStagedIngress::empty(),
+                                        ),
+                                    ));
+                                }
                             }
                             Poll::Ready(Ok(None)) => {
                                 restart = Some((

@@ -123,6 +123,12 @@ struct Command {
     receive: bool,
     preview: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayMode {
+    Direct,
+    DroppedPreview,
+    LiveBranch,
+}
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Accepted,
@@ -312,12 +318,58 @@ fn scoped_script_decoder_rejects_malformed_plans() {
     }
 }
 
+// This classification comes from the complete source contract inventory and
+// the actual retained preview. A representative self event may alias a wire
+// receive; its direction alone must never weaken the declared-receive check.
+fn local_receive_without_offer(
+    messages: &[Message],
+    command: Command,
+    cut: &crate::endpoint::proof_snapshot::OperationCutSnapshot,
+) -> bool {
+    assert!(cut.target.whole, "whole-query classification cannot be reused for a borrow");
+    if !command.receive {
+        return false;
+    }
+    let matches = |message: &&Message| {
+        message.to == cut.target.view
+            && message.contract == command.message.contract
+            && message.endpoint == command.message.endpoint
+    };
+    if messages.iter().filter(matches).any(|message| message.from != message.to) {
+        return false;
+    }
+    let mut local = messages.iter().filter(matches)
+        .filter(|message| message.from == message.to);
+    assert!(local.clone().next().is_some(), "query contract is absent from its source");
+    !local.any(|message| {
+        let source = usize::from(message.event);
+        assert!(message.endpoint.is_none(), "a local source has only unit payload");
+        cut.target.start <= source && source < cut.target.end
+            && cut.operations.iter().any(|slot| {
+                slot.view == cut.target.view
+                    && slot.lane == cut.target.lane
+                    && cut.target.owned_lanes.contains(&slot.lane)
+                    && slot.offered_event == Some(source)
+                    && cut.actor.steps.iter().any(|step| {
+                        step.view == cut.target.view
+                            && matches!(step.action,
+                                crate::global::typestate::LocalAction::Local {
+                                    eff_index, label, lane, ..
+                                } if eff_index.dense_ordinal() == source
+                                    && label == message.contract
+                                    && cut.target.owned_lanes.contains(&usize::from(lane)))
+                    })
+            })
+    })
+}
+
 async fn replay(
     programs: &Programs,
+    messages: &[Message],
     resolver_count: u16,
     decisions: &Decisions<'_>,
     commands: &[Command],
-    park_before_last: bool,
+    mode: ReplayMode,
 ) -> (Outcome, Option<u8>, Option<WholeCallObservation>) {
     let sid = SessionId::new(1);
     let network = InMemoryTransport::new(programs.issuance.iter().map(|&(role, _)| {
@@ -502,7 +554,7 @@ async fn replay(
             )
         });
         let last = index + 1 == commands.len();
-        if command.preview || park_before_last && last {
+        if command.preview || mode == ReplayMode::DroppedPreview && last {
             macro_rules! park {
                 ($endpoint:expr) => {{
                     let tag = crate::endpoint::proof_snapshot::view_tag($endpoint);
@@ -663,6 +715,9 @@ async fn replay(
                 }
             });
         }
+        let mut local_only_receive = observation.as_ref().is_some_and(|observation| {
+            local_receive_without_offer(messages, *command, &observation.cut)
+        });
         let mut rejected_before_io = false;
         macro_rules! observe {
             ($operation:expr) => {
@@ -670,7 +725,11 @@ async fn replay(
                     Ok(Ok(_)) => Outcome::Accepted,
                     Ok(Err(error)) => {
                         rejected_before_io = error.is_unavailable();
-                        if command.receive && observation.is_some() {
+                        if local_only_receive {
+                            assert_eq!(format!("{error:?}"),
+                                "EndpointError { operation: \"recv\", kind: PhaseInvariant }",
+                                "an unpreviewed local-only receive must reject its invalid API direction");
+                        } else if command.receive && observation.is_some() {
                             assert!(error.is_unavailable(),
                                 "a declared whole receive probe faulted a valid source execution: {command:?}: {error:?}; prefix={:?}; parked={parked_label:?}", &commands[..index]);
                         }
@@ -692,8 +751,58 @@ async fn replay(
                     None => Outcome::Unavailable,
                     Some(actor) => {
                         let endpoint = $views[actor].as_mut().unwrap();
-                        if command.receive {
-                            observe!(endpoint.recv::<Unit>())
+                        if mode == ReplayMode::LiveBranch && last {
+                            assert!(command.receive, "live-branch controls are receive queries");
+                            local_only_receive = false;
+                            let tag = crate::endpoint::proof_snapshot::view_tag(endpoint);
+                            let branch = match in_process::timeout(
+                                core::time::Duration::from_millis(1), endpoint.offer()).await {
+                                Ok(Ok(branch)) => branch,
+                                Ok(Err(_)) | Err(_) => return (Outcome::Unavailable, None, None),
+                            };
+                            parked_label = Some(branch.label());
+                            // SAFETY: this exact live RouteBranch still borrows
+                            // the same pinned InMemoryTransport endpoint.
+                            let cut = unsafe { tag.operation_cut::<InMemoryTransport>() };
+                            let selected = cut.operations.iter().find(|slot| {
+                                slot.view == cut.target.view && slot.lane == cut.target.lane
+                            }).and_then(|slot| slot.offered_event)
+                                .expect("a live branch must name its actual source row");
+                            let message = messages.iter().find(|message| {
+                                usize::from(message.event) == selected
+                            }).expect("offered source is absent from the original choreography");
+                            let can_receive = message.to == cut.target.view
+                                && message.contract == $label && message.endpoint.is_none();
+                            let observed = observation.as_mut().expect("live whole call has no cut");
+                            let mut expected = observed.cut.actor.clone();
+                            expected.views.iter_mut().find(|view| view.role == cut.target.view)
+                                .expect("preview target is absent").operation = "RouteBranch".into();
+                            assert_eq!(cut.actor, expected, "offer must not publish source progress");
+                            assert_eq!(cut.target, observed.cut.target);
+                            observed.cut = cut.clone();
+                            observed.preview = Some(cut);
+                            if can_receive {
+                                let result = observe!(branch.recv::<Unit>());
+                                assert_eq!(result, Outcome::Accepted,
+                                    "the actual matching live branch did not complete its receive");
+                                result
+                            } else {
+                                drop(branch);
+                                Outcome::Unavailable
+                            }
+                        } else if command.receive {
+                            let result = observe!(endpoint.recv::<Unit>());
+                            if local_only_receive {
+                                assert_eq!(result, Outcome::Rejected,
+                                    "an unpreviewed local-only receive unexpectedly succeeded or waited");
+                                let error = in_process::timeout(core::time::Duration::from_millis(1),
+                                    endpoint.recv::<Unit>()).await
+                                    .expect("a faulted local-only receive must not wait")
+                                    .expect_err("an invalid receive must leave a terminal run");
+                                assert_eq!(format!("{error:?}"),
+                                    "EndpointError { operation: \"recv\", kind: SessionFault(ProgressInvariantViolated) }");
+                            }
+                            result
                         } else {
                             observe!(endpoint.send::<Unit>(&()))
                         }
@@ -768,7 +877,8 @@ async fn replay(
             assert!(rejected_before_io,
                 "send after the only resource return must leave the run usable: {command:?}, got {outcome:?}");
         }
-        if rejected_before_io && let Some(observation) = observation.as_ref() {
+        if (rejected_before_io || local_only_receive)
+            && let Some(observation) = observation.as_ref() {
             // SAFETY: the rejected Future has ended. The actual target still
             // belongs to this replay's pinned InMemoryTransport actor.
             let after = unsafe {
@@ -792,15 +902,41 @@ async fn replay(
                     _ => unreachable!("replay view is in the generated role domain"),
                 }
             };
-            assert_eq!(
-                after.as_ref(),
-                Some(&observation.cut),
-                "a pre-I/O rejection changed progress, custody, fault or a retained preview: {command:?}"
-            );
+            if local_only_receive {
+                let after = after.as_ref().expect("invalid local call lost its affine handle");
+                let before = &observation.cut.actor;
+                assert!(before.fault.is_none(), "negative query starts at a valid source cut");
+                assert_eq!(after.actor.fault,
+                    Some(crate::rendezvous::SessionFaultKind::ProgressInvariantViolated));
+                assert_eq!(after.actor.steps, before.steps);
+                assert_eq!(after.actor.choices, before.choices);
+                assert_eq!(after.actor.retained_rolls, before.retained_rolls);
+                assert_eq!(after.actor.credited_rolls, before.credited_rolls);
+                assert_eq!(after.actor.completion_mutations, before.completion_mutations);
+                assert_eq!(after.actor.counter, before.counter);
+                assert_eq!(after.actor.live_views, before.live_views);
+                assert!(after.actor.view_headers().eq(before.view_headers()));
+                assert_eq!(after.target, observation.cut.target);
+            } else {
+                assert_eq!(
+                    after.as_ref(),
+                    Some(&observation.cut),
+                    "a pre-I/O rejection changed progress, custody, fault or a retained preview: {command:?}"
+                );
+            }
             // A resolver can choose a fork that needs an exact branch even
             // when another choice admits the whole send. Its decision is
             // audited at return, before any route or Endpoint commit.
             for (producer, event) in &captured.borrow()[call_records..] {
+                if local_only_receive {
+                    // A terminal API-domain violation retires transport ports.
+                    // It may release lanes, but may not send, receive, encode,
+                    // select a route, reset a roll, or poll transport input.
+                    assert_eq!(event.id(), hibana::runtime::tap::LANE_RELEASE);
+                    assert_eq!(*producer, observation.cut.actor.actor);
+                    assert_eq!(event.arg0(), sid.raw());
+                    continue;
+                }
                 use hibana::runtime::tap;
                 let id = (event.arg1() & 0xffff) as usize;
                 assert!(
@@ -951,6 +1087,94 @@ struct Scenario<'a> {
 
 #[hibana_runtime::main(in_process::InProcess::default())]
 #[test]
+async fn whole_receive_domain_preserves_local_negatives_and_wire_aliases()
+-> core::result::Result<(), hibana::EndpointError> {
+    type Unit = g::Msg<REPLAY_NOTICE, ()>;
+    let local = Message {
+        from: 0, to: 0, event: 0, contract: REPLAY_NOTICE,
+        endpoint: None, decisions: &[],
+    };
+    let command = Command { message: local, receive: true, preview: false };
+    let source = g::send::<0, 0, Unit>();
+    let programs = Programs {
+        p0: Some(project::<0>(&source)), p1: None, p2: None, p3: None,
+        issuance: &[], retired_roll_send: None, resolver_roles: &[],
+    };
+    let (actual, _, observed) =
+        replay(&programs, &[local], 0, &Decisions::Constant(&[]), &[command], ReplayMode::Direct).await;
+    assert_eq!(actual, Outcome::Rejected);
+    assert!(observed.unwrap().commit.is_none());
+
+    // The representative query is still the local occurrence, but the same
+    // public receive contract is declared by another source event. At the
+    // first cut it must be a recoverable refusal, never the local negative.
+    let wire = Message { from: 1, event: 1, ..local };
+    let source = g::seq(g::send::<0, 0, Unit>(), g::send::<1, 0, Unit>());
+    let programs = Programs {
+        p0: Some(project::<0>(&source)), p1: Some(project::<1>(&source)),
+        p2: None, p3: None, issuance: &[], retired_roll_send: None, resolver_roles: &[],
+    };
+    let messages = [local, wire];
+    let (actual, _, observed) =
+        replay(&programs, &messages, 0, &Decisions::Constant(&[]), &[command], ReplayMode::Direct).await;
+    assert_eq!(actual, Outcome::Rejected);
+    assert!(observed.unwrap().commit.is_none());
+    let commands = [
+        Command { receive: false, ..command },
+        Command { message: wire, receive: false, preview: false },
+        command,
+    ];
+    let (actual, _, observed) =
+        replay(&programs, &messages, 0, &Decisions::Constant(&[]), &commands, ReplayMode::Direct).await;
+    assert_eq!(actual, Outcome::Accepted);
+    assert_eq!(observed.unwrap().commit.map(|(source, _)| source), Some(1));
+    Ok(())
+}
+
+#[hibana_runtime::main(in_process::InProcess::default())]
+#[test]
+async fn whole_receive_live_branch_uses_its_actual_offer_cut()
+-> core::result::Result<(), hibana::EndpointError> {
+    type First = g::Msg<REPLAY_NOTICE, ()>;
+    type Tail = g::Msg<REPLAY_LOAN, ()>;
+    type Other = g::Msg<REPLAY_PROXY, ()>;
+    let source = g::route(
+        g::seq(g::send::<0, 0, First>(), g::send::<0, 0, Tail>()),
+        g::send::<0, 0, Other>(),
+    ).resolve::<0>();
+    let programs = Programs {
+        p0: Some(project::<0>(&source)), p1: None, p2: None, p3: None,
+        issuance: &[], retired_roll_send: None, resolver_roles: &[0],
+    };
+    let first = Message {
+        from: 0, to: 0, event: 0, contract: REPLAY_NOTICE,
+        endpoint: None, decisions: &[(0, false)],
+    };
+    let tail = Message { event: 1, contract: REPLAY_LOAN, ..first };
+    let other = Message { event: 2, contract: REPLAY_PROXY, decisions: &[(0, true)], ..first };
+    let messages = [first, tail, other];
+    let receive = Command { message: first, receive: true, preview: false };
+    let (actual, label, cut) = replay(&programs, &messages, 1,
+        &Decisions::Constant(&[]), &[receive], ReplayMode::LiveBranch).await;
+    assert_eq!(actual, Outcome::Accepted);
+    assert_eq!(label, Some(REPLAY_NOTICE));
+    assert_eq!(cut.unwrap().commit.map(|(source, _)| source), Some(0));
+    let commands = [Command { receive: false, ..receive }, Command { message: tail, ..receive }];
+    let (actual, label, cut) = replay(&programs, &messages, 1,
+        &Decisions::Constant(&[]), &commands, ReplayMode::LiveBranch).await;
+    assert_eq!(actual, Outcome::Accepted);
+    assert_eq!(label, Some(REPLAY_LOAN));
+    assert_eq!(cut.unwrap().commit.map(|(source, _)| source), Some(1));
+    let (actual, label, cut) = replay(&programs, &messages, 1,
+        &Decisions::Constant(&[]), &[Command { message: other, ..receive }], ReplayMode::LiveBranch).await;
+    assert_eq!(actual, Outcome::Unavailable);
+    assert_eq!(label, Some(REPLAY_NOTICE));
+    assert!(cut.unwrap().commit.is_none(), "a differently labelled branch was not invoked");
+    Ok(())
+}
+
+#[hibana_runtime::main(in_process::InProcess::default())]
+#[test]
 async fn alias_replay_keeps_the_recorded_resolver_input()
 -> core::result::Result<(), hibana::EndpointError> {
     type First = g::Msg<1, ()>;
@@ -990,6 +1214,7 @@ async fn alias_replay_keeps_the_recorded_resolver_input()
     assert_eq!(
         replay(
             &programs,
+            &[Message { event: 0, contract: 1, ..alias }, alias, actual],
             1,
             &decisions,
             &[
@@ -1004,7 +1229,7 @@ async fn alias_replay_keeps_the_recorded_resolver_input()
                     preview: false
                 },
             ],
-            false
+            ReplayMode::Direct
         )
         .await
         .0,
@@ -1044,11 +1269,15 @@ async fn offer_availability_uses_the_committed_source_not_a_future_contract_alia
         receive: false,
         preview: false,
     };
+    let messages = [
+        Message { event: 0, decisions: &[], ..alias }, alias,
+        Message { event: 2, contract: REPLAY_WORK, decisions: &[(0, true)], ..alias },
+    ];
     let (outcome, _, observed) =
-        replay(&programs, 1, &Decisions::Constant(&[]), &[command], false).await;
+        replay(&programs, &messages, 1, &Decisions::Constant(&[]), &[command], ReplayMode::Direct).await;
     assert_eq!(outcome, Outcome::Accepted);
     assert_eq!(observed.unwrap().commit.map(|(source, _)| source), Some(0));
-    let (_, parked, _) = replay(&programs, 1, &Decisions::Constant(&[]), &[command], true).await;
+    let (_, parked, _) = replay(&programs, &messages, 1, &Decisions::Constant(&[]), &[command], ReplayMode::DroppedPreview).await;
     assert_eq!(
         parked, None,
         "the current send is outside the later resolver choice"
@@ -1062,10 +1291,10 @@ async fn offer_availability_uses_the_committed_source_not_a_future_contract_alia
         command,
     ];
     let (outcome, _, observed) =
-        replay(&programs, 1, &Decisions::Constant(&[]), &prefix, false).await;
+        replay(&programs, &messages, 1, &Decisions::Constant(&[]), &prefix, ReplayMode::Direct).await;
     assert_eq!(outcome, Outcome::Accepted);
     assert_eq!(observed.unwrap().commit.map(|(source, _)| source), Some(1));
-    let (outcome, parked, _) = replay(&programs, 1, &Decisions::Constant(&[]), &prefix, true).await;
+    let (outcome, parked, _) = replay(&programs, &messages, 1, &Decisions::Constant(&[]), &prefix, ReplayMode::DroppedPreview).await;
     assert_eq!(outcome, Outcome::Accepted);
     assert_eq!(
         parked,
@@ -1162,7 +1391,7 @@ async fn replay_preserves_selected_holders_across_two_resource_transfers()
                 receive: false,
                 preview: false,
             });
-            let actual = replay(&programs, 0, &Decisions::Constant(&[]), &commands, false)
+            let actual = replay(&programs, &messages, 0, &Decisions::Constant(&[]), &commands, ReplayMode::Direct)
                 .await
                 .0;
             assert_eq!(
@@ -1239,7 +1468,7 @@ async fn replay_allows_retained_work_when_an_unused_resource_moves()
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        replay(&programs, 0, &Decisions::Constant(&[]), &commands, false)
+        replay(&programs, &messages, 0, &Decisions::Constant(&[]), &commands, ReplayMode::Direct)
             .await
             .0,
         Outcome::Accepted,
@@ -1319,6 +1548,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
         )
         .unwrap();
         let mut cuts = Vec::new();
+        let mut branches = Vec::new();
         let mut next_calls = Vec::new();
         let mut steps = BTreeMap::new();
         let mut separator = "";
@@ -1348,16 +1578,31 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                     };
                     let view = if receive { message.to } else { message.from };
                     let selector = (receive, view, message.contract, message.endpoint);
-                    let (accepted, parked_answer, direct, parked, cut) = match calls.entry(selector) {
+                    let (accepted, parked_answer, direct, parked, cut, branch) = match calls.entry(selector) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             commands.push(command);
                             let (actual, _, actual_cut) =
-                                replay(&programs, resolver_count, &decisions, &commands, false)
+                                replay(&programs, messages, resolver_count, &decisions, &commands, ReplayMode::Direct)
                                     .await;
                             let (parked, label, parked_cut) =
-                                replay(&programs, resolver_count, &decisions, &commands, true)
+                                replay(&programs, messages, resolver_count, &decisions, &commands, ReplayMode::DroppedPreview)
                                     .await;
+                            let local_contract = receive && messages.iter().any(|candidate| {
+                                candidate.from == candidate.to && candidate.to == view
+                                    && candidate.contract == message.contract
+                                    && candidate.endpoint == message.endpoint
+                            });
+                            let branch = if local_contract {
+                                let (result, label, cut) = replay(&programs, messages,
+                                    resolver_count, &decisions, &commands, ReplayMode::LiveBranch).await;
+                                let accepted = result == Outcome::Accepted;
+                                assert_eq!(accepted, cut.as_ref().and_then(|cut| cut.commit).is_some());
+                                let label = label.map_or_else(|| "null".into(), |label| label.to_string());
+                                format!("{{\"label\":{label},\"accepted\":{accepted},\"cut\":{}}}", cut_writer.record(cut))
+                            } else {
+                                "null".into()
+                            };
                             commands.pop();
                             let accepted = actual == Outcome::Accepted;
                             let committed = actual_cut.as_ref().and_then(|cut| cut.commit);
@@ -1394,13 +1639,14 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                             measured += 1;
                             entry.insert((accepted, parked_answer,
                                 committed.map(|(source, _)| source),
-                                parked_commit.map(|(source, _)| source), cut))
+                                parked_commit.map(|(source, _)| source), cut, branch))
                         }
                     };
                     questions += 1;
                     write!(observations, "{separator}[{accepted},{parked_answer}]").unwrap();
                     separator = ",";
                     cuts.push(cut.clone());
+                    branches.push(branch.clone());
                     let origin = u16::from(message.event);
                     let input = retained_input(programs.resolver_roles, command, choice);
                     let (direct_exact, parked_exact) = steps
@@ -1416,7 +1662,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                 }
             }
         }
-        writeln!(observations, "],\"cuts\":[{}]}}", cuts.join(",")).unwrap();
+        writeln!(observations, "],\"cuts\":[{}],\"branches\":[{}]}}", cuts.join(","), branches.join(",")).unwrap();
         (next_calls, steps)
     };
     let mut prefixes = std::collections::BTreeMap::from([((Vec::new(), Vec::new()), Vec::new())]);
@@ -1545,4 +1791,82 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
     std::println!("shape={case} public call pairs measured={measured} source questions={questions}");
     observations.flush().unwrap();
     cut_writer.finish();
+}
+
+// Regression extension. The original nonprimary04 failure remains preserved.
+#[hibana_runtime::main(in_process::InProcess::default())]
+#[test]
+async fn whole_receive_nonprimary_local_offer_is_a_legal_receive()
+-> core::result::Result<(), hibana::EndpointError> {
+    fn preserve_image<const ROLE: u8>(program: &RoleProgram<ROLE>, directory: &std::path::Path) {
+        let image = crate::global::compiled::images::RoleDescriptorRef::from_resident(
+            program.role_image_ref());
+        let data = crate::test_support::lean_descriptor::descriptor_json(image);
+        std::fs::write(directory.join(format!("image-{ROLE}.json")), data).unwrap();
+    }
+    type Local = g::Msg<REPLAY_NOTICE, ()>;
+    type Independent = g::Msg<REPLAY_LOAN, ()>;
+    type OtherLocal = g::Msg<REPLAY_PROXY, ()>;
+    let source = g::par(g::send::<0, 1, Independent>(),
+        g::route(g::send::<0, 0, Local>(), g::send::<0, 0, OtherLocal>()).resolve::<0>());
+    assert_eq!(g::diagnose(&source), None);
+    let programs = Programs {
+        p0: Some(project::<0>(&source)), p1: Some(project::<1>(&source)),
+        p2: None, p3: None, issuance: &[], retired_roll_send: None,
+        resolver_roles: &[0],
+    };
+    let wire = Message {
+        from: 0, to: 1, event: 0, contract: REPLAY_LOAN,
+        endpoint: None, decisions: &[],
+    };
+    let local = Message { to: 0, event: 1, contract: REPLAY_NOTICE,
+        decisions: &[(0, false)], ..wire };
+    let other = Message { event: 2, contract: REPLAY_PROXY,
+        decisions: &[(0, true)], ..local };
+    let messages = [wire, local, other];
+    let commands = [
+        Command { message: wire, receive: false, preview: false },
+        Command { message: local, receive: true, preview: false },
+    ];
+    let decisions = Decisions::Constant(&[]);
+    let directory = observation_root().join("nonprimary-local");
+    std::fs::create_dir_all(&directory).unwrap();
+    preserve_image(programs.p0.as_ref().unwrap(), &directory);
+    preserve_image(programs.p1.as_ref().unwrap(), &directory);
+    let (direct, _, direct_observed) = replay(&programs, &messages, 1, &decisions,
+        &commands, ReplayMode::Direct).await;
+    assert_eq!(direct, Outcome::Rejected, "no offer means this local receive is invalid");
+    std::fs::write(directory.join("direct-cut.json"),
+        operation_state_json(&direct_observed.unwrap().cut)).unwrap();
+
+    let (branch, label, observed) = replay(&programs, &messages, 1, &decisions,
+        &commands, ReplayMode::LiveBranch).await;
+    assert_eq!(branch, Outcome::Accepted);
+    assert_eq!(label, Some(REPLAY_NOTICE));
+    let observed = observed.unwrap();
+    let cut = &observed.cut;
+    let slot = cut.operations.iter().find(|slot|
+        slot.view == cut.target.view && slot.lane == cut.target.lane).unwrap();
+    let local_lane = cut.actor.steps.iter().find_map(|step| match step.action {
+        crate::global::typestate::LocalAction::Local { eff_index, lane, .. }
+            if step.view == 0 && eff_index.dense_ordinal() == 1 => Some(usize::from(lane)),
+        _ => None,
+    }).unwrap();
+    std::eprintln!("NONPRIMARY_LOCAL: target_lane={} retained_slot_lane={} actual_row_lane={} offered={:?} actual_branch={branch:?}",
+        cut.target.lane, slot.lane, local_lane, slot.offered_event);
+    std::fs::write(directory.join("branch-cut.json"), operation_state_json(cut)).unwrap();
+    assert_eq!(cut.target.lane, 0);
+    assert_eq!(local_lane, 1);
+    assert_eq!(slot.offered_event, Some(1));
+
+    let (parked, _, parked_observed) = replay(&programs, &messages, 1, &decisions,
+        &commands, ReplayMode::DroppedPreview).await;
+    assert_eq!(parked, Outcome::Accepted);
+    let parked_observed = parked_observed.unwrap();
+    std::fs::write(directory.join("parked-cut.json"),
+        operation_state_json(&parked_observed.cut)).unwrap();
+    std::fs::write(directory.join("parked-preview-cut.json"),
+        operation_state_json(parked_observed.preview.as_ref().unwrap())).unwrap();
+    std::eprintln!("NONPRIMARY_LOCAL_PATHS: direct={direct:?} branch={branch:?} parked={parked:?}");
+    Ok(())
 }

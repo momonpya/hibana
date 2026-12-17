@@ -189,9 +189,10 @@ pub const fn seq<
 
 /// Construct a choice between two protocol fragments.
 ///
-/// Both branches must have the same choosing role. By default, the first
-/// distinguishable message identifies the branch. Use [`Program::resolve`] to
-/// select it with a registered local function instead. Projection checks that
+/// The first sends must have the same source-derived choosing actor. Delegated
+/// logical roles may differ when their exact ownership expressions agree.
+/// By default, the first distinguishable message identifies the branch. Use
+/// [`Program::resolve`] to select it with a registered local function instead. Projection checks that
 /// other participants can learn the choice before acting on it.
 pub const fn route<
     Left: crate::global::program::Projectable,
@@ -444,7 +445,20 @@ pub struct Par<Left, Right>(PhantomData<(Left, Right)>);
 pub struct Resolve<Inner, const RESOLVER_ID: u16>(PhantomData<Inner>);
 
 /// A repeatable protocol fragment, constructed by [`Program::roll`].
-pub struct Roll<Inner>(PhantomData<Inner>);
+pub struct Roll<Inner, const MIN: u8 = 1>(PhantomData<Inner>);
+
+impl<Inner> Program<Roll<Inner>> {
+    /// Permit zero actual visits of this repeatable fragment.
+    ///
+    /// The original fragment remains available for a later first visit. An
+    /// empty expansion supplies no operation, ownership transfer or completed
+    /// visit. Projection must prove its entry and continuation ownership cuts.
+    /// Ordinary [`Program::roll`] retains its minimum of one actual visit.
+    pub const fn allow_empty(self) -> Program<Roll<Inner, 0>> {
+        let _ = self;
+        Program::new()
+    }
+}
 
 pub(crate) const fn project_image<const ROLE: u8, Steps>() -> (
     PhantomData<Steps>,

@@ -103,10 +103,13 @@ impl<'e, 'r, const ROLE: u8, D> OperationTarget<'e, 'r, ROLE, D> {
 
     /// Copy only a completed preview's borrow into its returned branch.
     /// The caller must ensure the old future will neither poll nor restore it.
-    pub(super) unsafe fn completed_preview(&self, label: u8) -> OperationTarget<'e, 'r, ROLE, u8> {
+    pub(super) unsafe fn completed_preview(
+        &self,
+        message: super::public_types::PreviewMessage,
+    ) -> OperationTarget<'e, 'r, ROLE, super::public_types::PreviewMessage> {
         let kind = match self.kind {
-            TargetKind::Endpoint(ptr, _) => TargetKind::Endpoint(ptr, label),
-            TargetKind::Parallel(ptr, _) => TargetKind::Parallel(ptr, label),
+            TargetKind::Endpoint(ptr, _) => TargetKind::Endpoint(ptr, message),
+            TargetKind::Parallel(ptr, _) => TargetKind::Parallel(ptr, message),
             TargetKind::InterruptedEndpoint(..) | TargetKind::InterruptedParallel(..) => {
                 crate::invariant()
             }

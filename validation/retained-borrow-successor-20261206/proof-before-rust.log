@@ -1,0 +1,11 @@
+'Hibana.RetainedBorrowSuccessor.source_order_is_strict' depends on axioms: [propext, Quot.sound]
+'Hibana.RetainedBorrowSuccessor.context_contains_body' depends on axioms: [propext, Quot.sound]
+'Hibana.RetainedBorrowSuccessor.context_preserves_internal_source_order' depends on axioms: [propext, Quot.sound]
+'Hibana.RetainedBorrowSuccessor.independent_parallel_arms_have_no_source_order' depends on axioms: [propext, Quot.sound]
+'Hibana.RetainedBorrowSuccessor.direction_does_not_change_the_source_successor' does not depend on any axioms
+'Hibana.RetainedBorrowSuccessor.a_successor_retains_the_complete_enclosing_roll' depends on axioms: [propext]
+'Hibana.RetainedBorrowSuccessor.a_successor_cannot_be_inside_the_borrow' depends on axioms: [propext, Quot.sound]
+'Hibana.RetainedBorrowSuccessor.an_unretained_roll_cannot_exclude_an_outside_operation' depends on axioms: [propext]
+'Hibana.RetainedBorrowSuccessor.an_independent_sibling_is_never_a_retained_successor' depends on axioms: [propext,
+ Quot.sound]
+'Hibana.RetainedBorrowSuccessor.outgoing_admission_still_requires_the_current_visit' depends on axioms: [propext]

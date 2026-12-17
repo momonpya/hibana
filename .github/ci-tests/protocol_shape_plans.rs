@@ -21,6 +21,7 @@ pub(super) enum Plans<'s> {
 #[derive(Clone, Copy)]
 enum ProposedExpansion<'s> {
     Copies(&'s Execution, usize),
+    Third(&'s Execution, usize),
     Resume {
         at: &'s Execution,
         scope: u64,
@@ -147,6 +148,13 @@ fn proposed_expansions<'s>(
         (Protocol::Roll(body), Execution::Roll(first, second)) => {
             out.push(ProposedExpansion::Copies(execution, 1));
             out.push(ProposedExpansion::Copies(execution, 3));
+            // A one-call query can start a third visit with a different
+            // resolver input. Reusing only the second visit misses LL-R and
+            // RR-L histories. Propose every source-body path for that new
+            // visit; the independent source/EPF checks still decide validity.
+            for rank in 0..path_count(body) {
+                out.push(ProposedExpansion::Third(execution, rank));
+            }
             proposed_expansions(root, body, first, out);
             proposed_expansions(root, body, second, out);
         }
@@ -397,7 +405,9 @@ impl<'s> Plans<'s> {
             // only one. Vary those nested counts together: changing just the
             // parent or just one child cannot witness that same source word.
             for change in &changes {
-                if let ProposedExpansion::Copies(parent, 3) = change {
+                if let ProposedExpansion::Copies(parent, 3) | ProposedExpansion::Third(parent, _) =
+                    change
+                {
                     let mut shorter = changes
                         .iter()
                         .filter(|change| {
@@ -526,7 +536,7 @@ fn expand(
                 let change = changes.iter().find(|change| match change {
                     ProposedExpansion::Alongside { at, .. }
                     | ProposedExpansion::Resume { at, .. } => std::ptr::eq(*at, segments[index].1),
-                    ProposedExpansion::Copies(..) => false,
+                    ProposedExpansion::Copies(..) | ProposedExpansion::Third(..) => false,
                 });
                 if let Some(ProposedExpansion::Alongside {
                     at,
@@ -646,9 +656,16 @@ fn expand(
             )
         }
         (Protocol::Roll(body), Execution::Roll(first, second)) => {
+            let third = changes.iter().find_map(|change| match change {
+                ProposedExpansion::Third(at, rank) if std::ptr::eq(*at, execution) => {
+                    Some(path_at(body, *rank))
+                }
+                _ => None,
+            });
             let copies = changes
                 .iter()
                 .find_map(|change| match change {
+                    ProposedExpansion::Third(at, _) if std::ptr::eq(*at, execution) => Some(3),
                     ProposedExpansion::Copies(at, copies) if std::ptr::eq(*at, execution) => {
                         Some(*copies)
                     }
@@ -673,7 +690,7 @@ fn expand(
                 let earlier = push(plan, [5, once as u64, second_id as u64, 0, 0, 0]);
                 let (third, third_size, third_holder) = expand(
                     body,
-                    Some(second),
+                    Some(third.as_ref().unwrap_or(second)),
                     second_holder,
                     offset + first_size + second_size,
                     plan,
@@ -700,6 +717,68 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_third_visit_can_change_choice_after_two_identical_delegated_visits() {
+        let message = |from, to, event, owned| Protocol::Message {
+            from,
+            to,
+            event,
+            contract: event,
+            owned,
+        };
+        let seq = |left, right| Protocol::Seq(Box::new(left), Box::new(right));
+        let body = Protocol::Resolved(
+            Box::new(seq(message(3, 2, 1, false), message(3, 2, 2, false))),
+            Box::new(seq(message(3, 2, 3, false), message(3, 2, 4, false))),
+            0,
+        );
+        let source = seq(
+            message(0, 1, 0, true),
+            seq(Protocol::Roll(Box::new(body)), message(1, 0, 5, true)),
+        );
+        let mut bytes = Vec::new();
+        Plans::new(&source, Coverage::Exhaustive)
+            .write_query_witnesses(0, &mut bytes)
+            .unwrap();
+        let plans: Vec<super::super::witness::SourcePlan> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let words: BTreeSet<_> = plans
+            .iter()
+            .map(|plan| {
+                let mut sends: Vec<_> = plan.calls.iter().filter(|call| call[3] == 0).collect();
+                sends.sort_by_key(|call| call[4]);
+                sends.iter().map(|call| call[2]).collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            words.contains(&vec![0, 1, 2, 1, 2, 3, 4, 5]),
+            "missing left/left/right"
+        );
+        assert!(
+            words.contains(&vec![0, 3, 4, 3, 4, 1, 2, 5]),
+            "missing right/right/left"
+        );
+        // Retained visits after the final return are separate untrusted
+        // candidates. Require all eight words before that actual return.
+        assert_eq!(
+            words
+                .iter()
+                .filter(|word| word.len() == 8 && word.last() == Some(&5))
+                .count(),
+            8
+        );
+        assert!(plans.iter().all(|plan| {
+            let returned = plan.calls.iter().find(|call| call[2] == 5).unwrap()[4];
+            plan.calls
+                .iter()
+                .filter(|call| call[1] == 3 && call[4] < returned)
+                .all(|call| call[0] == 1)
+        }));
+    }
 
     #[test]
     fn an_invalid_baseline_witness_is_an_error_not_an_omitted_script() {

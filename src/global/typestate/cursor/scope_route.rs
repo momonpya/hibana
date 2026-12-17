@@ -1,5 +1,6 @@
 mod event_progress;
 mod navigation;
+mod nullable;
 mod roll;
 mod row_completion;
 mod send_preview;
@@ -70,6 +71,20 @@ impl EventCursor {
                     .map(state_index_to_usize)
                 && role.is_none_or(|role| self.uses_view_at(pending_idx, role))
             {
+                if let Some(skipped) = self.nullable_predecessor_end(pending_idx, end) {
+                    // A lower-bound candidate only. The operation kernel must
+                    // establish the actual accepted-I/O cut before admission.
+                    pending = self.pending_event_steps(skipped.min(end)..end);
+                    continue;
+                }
+                if let Some(skipped) = self.passive_continuation_predecessor_end(
+                    pending_idx,
+                    Some(end),
+                    selected_arm_for_scope,
+                ) {
+                    pending = self.pending_event_steps(skipped.min(end)..end);
+                    continue;
+                }
                 if retained
                     && let Some(retained_end) = self.retained_roll_predecessor_end(step_idx, end)
                 {

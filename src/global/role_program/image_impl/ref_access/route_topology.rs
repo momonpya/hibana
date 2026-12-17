@@ -332,6 +332,80 @@ impl RoleImageRef {
         None
     }
 
+    /// Reuse only the immutable view/lane bounds across independent queries.
+    /// The first in-range query initializes the bounds; inspector results and
+    /// jumps are always evaluated again, even for repeated or decreasing seeds.
+    pub(crate) fn view_lane_step_searcher<'a>(
+        &'a self,
+        view: u8,
+        lane: u8,
+        mut inspect: impl FnMut(usize) -> core::ops::ControlFlow<(), usize> + 'a,
+    ) -> impl FnMut(usize) -> Option<usize> + 'a {
+        let prefix = (u32::from(view) << 8) | u32::from(lane);
+        let mut range = None;
+        move |start| {
+            let count = self.local_step_count();
+            if start >= count {
+                return None;
+            }
+            let (first, stop) = *range.get_or_insert_with(|| self.view_lane_slot_range(prefix));
+            let mut slot = self.view_lane_row_slot_at_or_after(start, first, stop);
+            while slot < stop {
+                let step = self.view_lane_step_at(slot);
+                match inspect(step) {
+                    core::ops::ControlFlow::Break(()) => return Some(step),
+                    core::ops::ControlFlow::Continue(start) => {
+                        slot += 1;
+                        if start != step + 1 {
+                            if start <= step {
+                                crate::invariant();
+                            }
+                            if start >= count {
+                                break;
+                            }
+                            slot = self.view_lane_row_slot_at_or_after(start, slot, stop);
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    fn view_lane_slot_range(&self, prefix: u32) -> (usize, usize) {
+        let first = self.view_lane_slot_at_or_after(prefix, 0, 0);
+        let mut low = first;
+        let mut high = self.local_step_count();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            // This comparison also covers prefix 0xffff without constructing
+            // an overflowing next-prefix composite key.
+            if self.view_lane_step_key(self.view_lane_step_at(mid)) >> 16 <= prefix {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        (first, low)
+    }
+
+    fn view_lane_row_slot_at_or_after(
+        &self,
+        start: usize,
+        mut low: usize,
+        mut high: usize,
+    ) -> usize {
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.view_lane_step_at(mid) < start {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
     fn view_lane_slot_at_or_after(&self, prefix: u32, start: usize, mut low: usize) -> usize {
         let key = (prefix << 16) | start as u32;
         let mut high = self.local_step_count();

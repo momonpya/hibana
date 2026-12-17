@@ -6,6 +6,82 @@ mod tests;
 use crate::global::{const_dsl::ReentryMark, event_program::LocalEventRowSet};
 
 impl EventCursor {
+    /// An actual incoming suffix can make an unknown, locally empty choice
+    /// unnecessary. This reads source evidence only; it publishes no arm and
+    /// changes no completion bits. A partially observed arm cannot be erased.
+    pub(super) fn passive_continuation_predecessor_end(
+        &self,
+        predecessor: usize,
+        target: Option<usize>,
+        selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
+    ) -> Option<usize> {
+        let program = self.machine().event_program();
+        let source = self.program_ref();
+        if !source.has_actor_bindings() || source.actor_decision_count() != 0 {
+            return None;
+        }
+        let chain =
+            self.route_commit_range_for_conflict(self.event_conflict_for_index(predecessor))?;
+        for row in self.route_commit_rows(chain) {
+            let Some(super::LocalConflict::RouteArm { scope, .. }) = row.to_conflict() else {
+                crate::invariant();
+            };
+            if selected(scope).is_some() {
+                continue;
+            }
+            let slot = crate::invariant_some(self.route_scope_slot_inner(scope));
+            let left = crate::invariant_some(program.route_arm_event_row_by_slot(slot, 0));
+            let right = crate::invariant_some(program.route_arm_event_row_by_slot(slot, 1));
+            let body = match (left.start() == left.end(), right.start() == right.end()) {
+                (false, true) => left,
+                (true, false) => right,
+                _ => continue,
+            };
+            let range = crate::invariant_some(self.route_scope_rows(scope));
+            if target.is_some_and(|target| target < range.end())
+                || (body.start()..body.end()).any(|index| self.local_event_done(index))
+            {
+                continue;
+            }
+            if let Some(index) = target
+                && let Some(incoming) = self.event_row_at(index)
+                && incoming.direction() == crate::global::role_program::RoleLocalDirection::Recv
+                && source.source_erased_observer_continuation(
+                    scope,
+                    self.role(),
+                    incoming.effect().dense_ordinal(),
+                )
+            {
+                return Some(range.end());
+            }
+            // A cached receive may justify later local completion only when
+            // that source occurrence cannot be from an earlier roll visit.
+            // Repeating continuation sites retain the original admission.
+            let finish = target.unwrap_or(self.local_steps_len());
+            for witness in range.end()..finish {
+                if !self.local_event_done(witness) {
+                    continue;
+                }
+                let incoming = crate::invariant_some(self.event_row_at(witness));
+                let event = incoming.effect().dense_ordinal();
+                if incoming.direction() != crate::global::role_program::RoleLocalDirection::Recv
+                    || !source.source_nonrepeating(event)
+                    || !source.source_erased_observer_continuation(scope, self.role(), event)
+                {
+                    continue;
+                }
+                if let Some(target) = target {
+                    let next = crate::invariant_some(self.event_row_at(target));
+                    if !source.source_precedes(event, next.effect().dense_ordinal()) {
+                        continue;
+                    }
+                }
+                return Some(range.end());
+            }
+        }
+        None
+    }
+
     pub(super) fn excluded_arm_end(&self, index: usize, scope: ScopeId, arm: u8) -> usize {
         let slot = crate::invariant_some(self.route_scope_slot_inner(scope));
         let row = crate::invariant_some(
@@ -25,6 +101,7 @@ impl EventCursor {
         source: core::ops::Range<usize>,
         owns_endpoint: bool,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
+        retired_nullable_event: &mut dyn FnMut(usize) -> bool,
     ) -> bool {
         use crate::{eff::EventPayload, global::role_program::RoleLocalDirection};
         if source.is_empty() {
@@ -33,6 +110,12 @@ impl EventCursor {
         let first = self.source_effect_start(source.start);
         let finish = self.source_effect_start(source.end);
         for idx in self.pending_event_steps(first..finish) {
+            if self
+                .passive_continuation_predecessor_end(idx, None, selected_arm_for_scope)
+                .is_some()
+            {
+                continue;
+            }
             let (eff, direction) =
                 crate::invariant_some(self.machine().event_program().operation_at(idx));
             let receiving = direction == RoleLocalDirection::Recv;
@@ -51,6 +134,7 @@ impl EventCursor {
                     None,
                     selected_arm_for_scope,
                 )
+                && !retired_nullable_event(eff.dense_ordinal())
             {
                 return false;
             }
@@ -302,6 +386,25 @@ impl EventCursor {
         let retained = retained_completion && target.is_some_and(|target| self.is_recv_at(target));
         let mut pending = self.pending_event_steps(row_set.start()..row_set.end());
         while let Some(idx) = pending.next() {
+            if let Some(target) = target
+                && let Some(end) = self.nullable_predecessor_end(idx, target)
+            {
+                // Discovery of a continuation does not complete an actual
+                // visit. In particular target=None keeps terminal completion
+                // strict, and the kernel still checks every discharged cut.
+                pending = self.pending_event_steps(end.min(row_set.end())..row_set.end());
+                continue;
+            }
+            if let Some(target) = target
+                && let Some(end) = self.passive_continuation_predecessor_end(
+                    idx,
+                    Some(target),
+                    selected_arm_for_scope,
+                )
+            {
+                pending = self.pending_event_steps(end.min(row_set.end())..row_set.end());
+                continue;
+            }
             if retained
                 && let Some(end) =
                     self.retained_roll_predecessor_end(idx, crate::invariant_some(target))

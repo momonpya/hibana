@@ -60,7 +60,11 @@ pub fn projected<const ROLE: u8>(
     (0..count).map(move |index| {
         if index == 0 {
             return TapEvent::new(
-                1 | (u32::from(source.has_actor_bindings()) << 16),
+                (if source.source_has_nullable_roll() {
+                    2
+                } else {
+                    1
+                }) | (u32::from(source.has_actor_bindings()) << 16),
                 ids::PROJECTED_PROGRAM,
                 key,
                 (events as u32) << 16 | markers as u32,

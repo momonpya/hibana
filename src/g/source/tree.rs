@@ -42,6 +42,8 @@ impl Message {
 pub struct Summary {
     events: usize,
     sequential: bool,
+    roll_allows_empty: bool,
+    has_nullable_roll: bool,
     used_roles: [u64; (u8::MAX as usize + 1).div_ceil(u64::BITS as usize)],
     transferred_roles: [u64; (u8::MAX as usize + 1).div_ceil(u64::BITS as usize)],
 }
@@ -54,6 +56,8 @@ impl Summary {
                 None => panic!("source event count overflow"),
             },
             sequential,
+            roll_allows_empty: false,
+            has_nullable_roll: left.has_nullable_roll() || right.has_nullable_roll(),
             used_roles: [
                 left.used_role_word(0) | right.used_role_word(0),
                 left.used_role_word(1) | right.used_role_word(1),
@@ -107,11 +111,20 @@ impl<'a> Source<'a> {
     }
 
     pub const fn roll(body: &'a Self) -> Self {
+        Self::roll_with_minimum(body, 1)
+    }
+
+    pub const fn roll_with_minimum(body: &'a Self, minimum: u8) -> Self {
+        if minimum > 1 {
+            panic!("roll minimum must be zero or one");
+        }
         Self::Roll(
             body,
             Summary {
                 events: body.event_count(),
                 sequential: body.is_sequential(),
+                roll_allows_empty: minimum == 0,
+                has_nullable_roll: minimum == 0 || body.has_nullable_roll(),
                 used_roles: [
                     body.used_role_word(0),
                     body.used_role_word(1),
@@ -126,6 +139,23 @@ impl<'a> Source<'a> {
                 ],
             },
         )
+    }
+
+    pub const fn roll_allows_empty(&self) -> bool {
+        match self {
+            Self::Roll(_, summary) => summary.roll_allows_empty,
+            _ => false,
+        }
+    }
+
+    pub const fn has_nullable_roll(&self) -> bool {
+        match self {
+            Self::Send(_) => false,
+            Self::Seq(_, _, summary)
+            | Self::Par(_, _, summary)
+            | Self::Route { summary, .. }
+            | Self::Roll(_, summary) => summary.has_nullable_roll,
+        }
     }
     /// Source occurrence lookup; its ordinal does not impose execution order.
     pub const fn message_at(&self, event: usize) -> Message {

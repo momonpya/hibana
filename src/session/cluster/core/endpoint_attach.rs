@@ -5,6 +5,19 @@ use super::{
 
 use crate::global::role_program::ViewLanes;
 
+/// Attachment may run cleanup callbacks under registry or scratch access.
+/// Flush only after publication or complete rollback, including ReservedSlot.
+/// This stack guard adds no callback between individual lane attachments.
+struct WakeAfterAttachment<'r, 'cfg, T: crate::transport::Transport> {
+    rv: &'r crate::rendezvous::core::Rendezvous<'cfg, 'cfg, T>,
+}
+
+impl<T: crate::transport::Transport> Drop for WakeAfterAttachment<'_, '_, T> {
+    fn drop(&mut self) {
+        self.rv.flush_pending_endpoint_wakes(None);
+    }
+}
+
 struct SecondaryEndpointLaneAttach<'lease, T>
 where
     T: crate::transport::Transport + 'lease,
@@ -229,6 +242,12 @@ where
     where
         'cfg: 'r,
     {
+        let rv = self
+            .locals()
+            .get_checked(&rv_id)
+            .map_err(Self::map_rendezvous_access_error)
+            .map_err(AttachError::cluster)?;
+        let _wake = WakeAfterAttachment { rv };
         let attach = || {
             let (slot, generation) = self.attach_public_endpoint_inner(rv_id, sid, program)?;
             let ptr = self.public_endpoint_header_ptr::<ROLE>(rv_id, slot, generation);
@@ -245,11 +264,6 @@ where
         {
             return attach();
         }
-        let rv = self
-            .locals()
-            .get_checked(&rv_id)
-            .map_err(Self::map_rendezvous_access_error)
-            .map_err(AttachError::cluster)?;
         let binding = rv.transport().session_role_binding(sid, ROLE);
         let endpoint = {
             let reservation = match binding.as_deref() {

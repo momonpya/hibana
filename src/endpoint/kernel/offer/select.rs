@@ -25,8 +25,11 @@ where
         carried_observation: Option<lane_port::FrameObservation>,
         frontier_visited: &mut FrontierVisitSet,
         projected: Option<ProjectedOfferFrontier>,
+        mode: crate::endpoint::OfferMode,
     ) -> RecvResult<Option<ObservedIngressSelection>> {
-        if let Some(selection) = self.select_observed_ingress(carried_key, carried_observation)? {
+        if let Some(selection) =
+            self.select_observed_ingress(carried_key, carried_observation, mode)?
+        {
             return Ok(Some(selection));
         }
         if let Some(observed) = carried_observation {
@@ -37,6 +40,12 @@ where
                 lane_port::FrameMismatch::label_mismatch(observed),
             );
             return Err(RecvError::PhaseInvariant);
+        }
+        // Exact observed ingress above keeps its original classifier, including
+        // mismatches and PendingReceive. Incoming interest does not manufacture
+        // an input from a projected outgoing/local/terminal choice.
+        if mode.incoming_only() {
+            return Ok(None);
         }
         if carried_lane.is_none()
             && let Some(frontier) = projected

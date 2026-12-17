@@ -18,6 +18,217 @@ fn event(from: u8, to: u8) -> EffAtom {
 }
 
 #[test]
+fn empty_paths_specialization_preserves_physical_choices_and_retries() {
+    use super::{ActorMap, CausalRoles, NeedChoice, SourceArm, SourceSelection, Visit};
+
+    fn observed<T>(result: Result<T, NeedChoice>) -> Result<T, (SourceScope, u8)> {
+        result.map_err(|choice| {
+            let visit = match choice.visit {
+                Visit::Shared => 0,
+                Visit::Current => 1,
+                Visit::Next => 2,
+            };
+            (choice.scope, visit)
+        })
+    }
+
+    let inner = SourceScope {
+        start: 2,
+        split: 4,
+        stop: 6,
+    };
+    let outer = SourceScope {
+        start: 0,
+        split: 1,
+        stop: 8,
+    };
+    let body = RollBodyRange::new(2, 6);
+    let image = SourceActorImage::<3, 2>::causal_fixture(
+        &[[256, 256], [5, 6], [257, 257]],
+        &[(inner, [7, 8]), (outer, [256, 9])],
+    );
+    let atom = event(0, 1);
+    let empty = SourceContext::new(&[]);
+    let paths = Paths {
+        shared: &empty,
+        current: &empty,
+        next: &empty,
+    };
+    let compare = |paths: Paths<'_>, repeated| {
+        let original = ActorMap::Owned {
+            image: &image,
+            events: image.event_actors(),
+            paths,
+            repeated,
+        };
+        let specialized = ActorMap::from_paths(&image, paths, repeated);
+        for iteration in [0, 1, usize::MAX] {
+            for scope in [inner, outer] {
+                assert_eq!(
+                    specialized.selection(scope, iteration),
+                    original.selection(scope, iteration)
+                );
+                assert_eq!(
+                    specialized.selected_route(
+                        scope.start as usize,
+                        scope.split as usize,
+                        scope.stop as usize,
+                        iteration
+                    ),
+                    original.selection(scope, iteration)
+                );
+            }
+            for event in 0..image.event_count() {
+                assert_eq!(
+                    observed(specialized.receiver(event, atom, iteration)),
+                    observed(original.receiver(event, atom, iteration))
+                );
+                for bits in 0..8u8 {
+                    let mut facts = CausalRoles::empty();
+                    for (index, role) in [7, 8, 9].into_iter().enumerate() {
+                        if bits & (1 << index) != 0 {
+                            facts.insert(role);
+                        }
+                    }
+                    assert_eq!(
+                        observed(specialized.sender_known(event, atom, iteration, &facts)),
+                        observed(original.sender_known(event, atom, iteration, &facts))
+                    );
+                }
+            }
+        }
+    };
+    compare(paths, None);
+    compare(paths, Some(body));
+    let unselected = ActorMap::from_paths(&image, paths, Some(body));
+    assert!(matches!(&unselected, ActorMap::Unselected { .. }));
+    assert_eq!(observed(unselected.receiver(0, atom, 0)), Err((inner, 1)));
+    assert_eq!(observed(unselected.receiver(0, atom, 1)), Err((inner, 2)));
+    assert_eq!(observed(unselected.receiver(2, atom, 0)), Err((outer, 0)));
+    assert_eq!(observed(unselected.receiver(1, atom, 0)), Ok(6));
+    let mut facts = CausalRoles::empty();
+    facts.insert(5);
+    assert_eq!(
+        observed(unselected.sender_known(1, atom, 0, &facts)),
+        Ok(true)
+    );
+    facts.insert(7);
+    assert_eq!(
+        observed(unselected.sender_known(2, atom, 0, &facts)),
+        Err((outer, 0))
+    );
+    facts.insert(8);
+    facts.insert(9);
+    assert_eq!(
+        observed(unselected.sender_known(2, atom, 0, &facts)),
+        Ok(true)
+    );
+
+    let selected = SourceSelection {
+        scope: inner,
+        arm: SourceArm::Left,
+    };
+    let linear = [selected];
+    let indexed = [None, None, None, None, Some(selected)];
+    let slots = [None, None, None, None, Some(SourceArm::Right)];
+    let contexts = [
+        SourceContext::new(&linear),
+        SourceContext::from_index(&[]),
+        SourceContext::from_index(&indexed),
+        SourceContext::SourceSlots(&[]),
+        SourceContext::SourceSlots(&slots),
+        empty.select(selected),
+    ];
+    for context in &contexts {
+        for visit in [Visit::Shared, Visit::Current, Visit::Next] {
+            let mut varied = paths;
+            match visit {
+                Visit::Shared => varied.shared = context,
+                Visit::Current => varied.current = context,
+                Visit::Next => varied.next = context,
+            }
+            assert!(matches!(
+                ActorMap::from_paths(&image, varied, Some(body)),
+                ActorMap::Owned { .. }
+            ));
+            compare(varied, None);
+            compare(varied, Some(body));
+        }
+    }
+
+    let current = empty.select(selected);
+    let next = empty.select(SourceSelection {
+        arm: SourceArm::Right,
+        ..selected
+    });
+    let shared = empty.select(SourceSelection {
+        scope: outer,
+        arm: SourceArm::Right,
+    });
+    let retried = ActorMap::from_paths(
+        &image,
+        Paths {
+            shared: &shared,
+            current: &current,
+            next: &next,
+        },
+        Some(body),
+    );
+    assert!(matches!(&retried, ActorMap::Owned { .. }));
+    assert_eq!(observed(retried.receiver(0, atom, 0)), Ok(7));
+    assert_eq!(observed(retried.receiver(0, atom, 1)), Ok(8));
+    assert_eq!(observed(retried.receiver(2, atom, 0)), Ok(9));
+    assert_eq!(observed(retried.receiver(2, atom, 1)), Ok(9));
+
+    // Exercise the real conflict restart: its initial physical receiver needs
+    // the preceding route's choice, and only the right retry finds a conflict.
+    let retry_scope = SourceScope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let mut events = EffList::<16>::new_partitioned(4, 8, 0)
+        .push(event(0, 1))
+        .push(event(2, 1))
+        .push(event(0, 1))
+        .push(event(2, 1));
+    events.push_route_scope_mut(ScopeId::route(0), 0, 1, 2, ReentryMark::SinglePass);
+    let image = SourceActorImage::<16, 1>::causal_fixture(
+        &[[3, 4], [3, 4], [5, 256], [7, 9]],
+        &[(retry_scope, [7, 8])],
+    );
+    let scopes = FlowIndex::new(&events, Some(&image));
+    let query = Obligation {
+        events: &events,
+        scope_offsets: &scopes,
+        actors: Some(&image),
+        earlier: 2,
+        end: 4,
+        repeated: None,
+        passive_entry: None,
+    };
+    let initial = ActorMap::from_paths(&image, paths, None);
+    assert_eq!(
+        observed(query.run(&initial, Some(3), 0)),
+        Err((retry_scope, 0))
+    );
+    for (arm, expected) in [(SourceArm::Left, None), (SourceArm::Right, Some(3))] {
+        let selected = empty.select(SourceSelection {
+            scope: retry_scope,
+            arm,
+        });
+        let selected_paths = Paths {
+            shared: &selected,
+            ..paths
+        };
+        let selected_map = ActorMap::from_paths(&image, selected_paths, None);
+        assert!(matches!(&selected_map, ActorMap::Owned { .. }));
+        assert_eq!(observed(query.run(&selected_map, Some(3), 0)), Ok(expected));
+    }
+    assert_eq!(query.conflict_from(paths, Some(3), 0), Some(3));
+}
+
+#[test]
 fn actor_prefix_queries_match_direct_physical_participation() {
     use super::{ActorMap, FlowRange};
     let events = EffList::<3>::new()
@@ -840,4 +1051,178 @@ fn route_query_covers_every_u8_actor_triple_and_correlation() {
     }
     assert_eq!(checked, 2 * 256u64.pow(3));
     std::eprintln!("exhaustive route queries checked={checked}");
+}
+
+fn fixed_prefix_source(shape: usize) -> EffList<32> {
+    let mut events = EffList::<32>::new_partitioned(4, 24, 0)
+        .push(event(0, 1))
+        .push(event(1, 2))
+        .push(event(2, 1))
+        .push(event(0, 2));
+    match shape {
+        0 => {}
+        1 => events.push_route_scope_mut(ScopeId::route(0), 0, 2, 4, ReentryMark::SinglePass),
+        2 => events.push_parallel_scope_mut(ScopeId::parallel(0), 0, 2, 4),
+        3 => events.push_roll_scope_mut(ScopeId::roll_scope(0), 0, 4),
+        4 => events.push_route_scope_mut(ScopeId::route(0), 0, 1, 2, ReentryMark::SinglePass),
+        5 => events.push_route_scope_mut(ScopeId::route(0), 1, 2, 3, ReentryMark::SinglePass),
+        6 => {
+            events.push_route_scope_mut(ScopeId::route(1), 0, 1, 2, ReentryMark::SinglePass);
+            events.push_route_scope_mut(ScopeId::route(0), 0, 2, 4, ReentryMark::SinglePass);
+        }
+        7 => {
+            events.push_route_scope_mut(ScopeId::route(1), 0, 1, 2, ReentryMark::SinglePass);
+            events.push_route_scope_mut(ScopeId::route(2), 2, 3, 4, ReentryMark::SinglePass);
+            events.push_parallel_scope_mut(ScopeId::parallel(0), 0, 2, 4);
+        }
+        8 => {
+            events.push_roll_scope_mut(ScopeId::roll_scope(2), 0, 2);
+            events.push_route_scope_mut(ScopeId::route(1), 0, 2, 4, ReentryMark::Reentrant);
+            events.push_roll_scope_mut(ScopeId::roll_scope(0), 0, 4);
+        }
+        9 => {
+            events.push_parallel_scope_mut(ScopeId::parallel(1), 0, 1, 2);
+            events.push_parallel_scope_mut(ScopeId::parallel(2), 2, 3, 4);
+            events.push_route_scope_mut(ScopeId::route(0), 0, 2, 4, ReentryMark::SinglePass);
+        }
+        10 => events.push_parallel_scope_mut(ScopeId::parallel(0), 1, 2, 4),
+        11 => events.push_roll_scope_mut(ScopeId::roll_scope(0), 1, 3),
+        12 => {
+            events.push_parallel_scope_mut(ScopeId::parallel(1), 1, 2, 3);
+            events.push_roll_scope_mut(ScopeId::roll_scope(0), 0, 4);
+        }
+        13 => {
+            events.push_route_scope_mut(ScopeId::route(2), 1, 2, 4, ReentryMark::Reentrant);
+            events.push_roll_scope_mut(ScopeId::roll_scope(1), 1, 4);
+            events.push_route_scope_mut(ScopeId::route(0), 0, 1, 4, ReentryMark::SinglePass);
+        }
+        _ => unreachable!(),
+    }
+    events
+}
+
+#[test]
+fn fixed_actor_batch_prefixes_match_pointwise_queries_across_structures() {
+    use super::{ActorMap, CausalRoles, FlowRange, fixed_actor_prefixes};
+    let context = SourceContext::new(&[]);
+    let paths = Paths {
+        shared: &context,
+        current: &context,
+        next: &context,
+    };
+    let mut checked = 0;
+    for encoding in 0..3usize.pow(8) {
+        let mut word = encoding;
+        let mut physical = [[0u16; 2]; 4];
+        for pair in &mut physical {
+            for actor in pair {
+                *actor = (word % 3) as u16;
+                word /= 3;
+            }
+        }
+        let image = SourceActorImage::<32, 0>::causal_fixture(&physical, &[]);
+        for shape in 0..14 {
+            let events = fixed_prefix_source(shape);
+            let scopes = FlowIndex::new(&events, Some(&image));
+            let actor_map = ActorMap::from_paths(&image, paths, None);
+            let query = Obligation {
+                events: &events,
+                scope_offsets: &scopes,
+                actors: Some(&image),
+                earlier: 0,
+                end: 4,
+                repeated: None,
+                passive_entry: None,
+            };
+            let range = FlowRange {
+                start: 0,
+                end: 4,
+                marker_floor: 0,
+            };
+            let mut flags = [true; 32];
+            let after = fixed_actor_prefixes(
+                &events,
+                &actor_map,
+                &scopes,
+                range,
+                CausalRoles::empty(),
+                &mut flags,
+            );
+            for target in 0..4 {
+                let actor = physical[target][1] as u8;
+                let expected = query.actor_precedes(&actor_map, range, target, actor, 0);
+                assert_eq!(
+                    Some(flags[target]),
+                    expected.ok(),
+                    "encoding={encoding} shape={shape} target={target} actor={actor}"
+                );
+                checked += 1;
+            }
+            for actor in 0..3 {
+                assert_eq!(
+                    Some(after.contains(actor)),
+                    query.actor_precedes(&actor_map, range, 4, actor, 0).ok(),
+                    "whole encoding={encoding} shape={shape} actor={actor}"
+                );
+                checked += 1;
+            }
+            assert!(flags[4..].iter().all(|&untouched| untouched));
+        }
+    }
+    assert_eq!(checked, 642_978);
+}
+
+#[test]
+fn fixed_actor_batch_retains_common_input_without_parallel_cross_feed() {
+    use super::{ActorMap, CausalRoles, FlowRange, fixed_actor_prefixes};
+    for shape in 0..14 {
+        let events = fixed_prefix_source(shape);
+        let scopes = FlowIndex::new::<0>(&events, None);
+        let actors = ActorMap::<32, 0>::Logical;
+        let query = Obligation {
+            events: &events,
+            scope_offsets: &scopes,
+            actors: None::<&SourceActorImage<32, 0>>,
+            earlier: 0,
+            end: 4,
+            repeated: None,
+            passive_entry: None,
+        };
+        let range = FlowRange {
+            start: 0,
+            end: 4,
+            marker_floor: 0,
+        };
+        for bits in 0..8 {
+            let mut input = CausalRoles::empty();
+            for actor in 0..3 {
+                if bits & (1 << actor) != 0 {
+                    input.insert(actor);
+                }
+            }
+            let mut flags = [false; 32];
+            let after = fixed_actor_prefixes(&events, &actors, &scopes, range, input, &mut flags);
+            for target in 0..4 {
+                let actor = events.atom_at(target).to;
+                assert_eq!(
+                    Some(flags[target]),
+                    query
+                        .actor_precedes(&actors, range, target, actor, 0)
+                        .ok()
+                        .map(|prior| input.contains(actor) || prior),
+                    "shape={shape} bits={bits} target={target}"
+                );
+            }
+            for actor in 0..3 {
+                assert_eq!(
+                    Some(after.contains(actor)),
+                    query
+                        .actor_precedes(&actors, range, 4, actor, 0)
+                        .ok()
+                        .map(|prior| input.contains(actor) || prior),
+                    "whole shape={shape} bits={bits} actor={actor}"
+                );
+            }
+        }
+    }
 }

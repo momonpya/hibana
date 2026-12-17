@@ -3,6 +3,10 @@ mod common;
 mod dynamic_route_scope;
 #[path = "../examples/support/in_process.rs"]
 pub mod in_process;
+#[path = "dynamic_route_scope_resolver/inactive_arm.rs"]
+mod inactive_arm;
+#[path = "dynamic_route_scope_resolver/parallel_exit.rs"]
+mod parallel_exit;
 
 use common::TestTransport;
 use dynamic_route_scope::*;

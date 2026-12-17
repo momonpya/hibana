@@ -1,3 +1,4 @@
+use super::super::super::PackedRollScopeRow;
 use super::{
     ColumnRange, ROLE_IMAGE_LANE_RANGE_STRIDE, ROLE_IMAGE_ROLL_SCOPE_STRIDE, ScopeId,
     column_row_offset, read_u16, read_u32,
@@ -21,7 +22,9 @@ const fn decode_roll_scope_metadata<const N: usize>(
         None => return None,
     };
     let scope = match read_u16(bytes, offset) {
-        Some(scope) if scope < ScopeId::LOCAL_CAPACITY => scope,
+        Some(raw) if PackedRollScopeRow::valid_scope_raw(raw) => {
+            raw & (ScopeId::LOCAL_CAPACITY - 1)
+        }
         Some(_) | None => return None,
     };
     let raw = match read_u32(bytes, offset + 2) {
